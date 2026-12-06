@@ -22,8 +22,8 @@ arm_lib="$module_root/lib/aarch64-apple-darwin"
 intel_lib="$module_root/lib/x86_64-apple-darwin"
 dylibs=(libsherpa-onnx-c-api.dylib libonnxruntime.dylib)
 for library in "${dylibs[@]}"; do
-  xcrun lipo -verify_arch arm64 "$arm_lib/$library"
-  xcrun lipo -verify_arch x86_64 "$intel_lib/$library"
+  xcrun lipo "$arm_lib/$library" -verify_arch arm64
+  xcrun lipo "$intel_lib/$library" -verify_arch x86_64
 done
 
 # Wails builds the binding generator before Vite fills the embedded directory.
@@ -82,7 +82,7 @@ for arch in arm64 x86_64; do
 done
 xcrun lipo -create "$work/app-arm64" "$work/app-x86_64" -output "$executable"
 chmod 755 "$executable"
-xcrun lipo -verify_arch arm64 x86_64 "$executable"
+xcrun lipo "$executable" -verify_arch arm64 x86_64
 
 signing_identity=${MACOS_CODESIGN_IDENTITY:--}
 sign_flags=(--timestamp=none)
@@ -92,7 +92,7 @@ fi
 for library in "${dylibs[@]}"; do
   target="$frameworks/$library"
   xcrun lipo -create "$arm_lib/$library" "$intel_lib/$library" -output "$target"
-  xcrun lipo -verify_arch arm64 x86_64 "$target"
+  xcrun lipo "$target" -verify_arch arm64 x86_64
   codesign --force --sign "$signing_identity" "${sign_flags[@]}" "$target"
 done
 codesign --force --sign "$signing_identity" "${sign_flags[@]}" \
