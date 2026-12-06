@@ -1,0 +1,274 @@
+export type SessionStatus = 'draft' | 'practicing' | 'completed'
+export type ASRState = 'pending' | 'processing' | 'done' | 'failed'
+export type Protocol = 'openai' | 'openai_responses' | 'anthropic' | 'gemini' | 'ollama'
+
+export interface Session {
+  id: string
+  materialId: string
+  title: string
+  mediaPath: string
+  mediaType: 'audio' | 'video'
+  durationMs: number
+  status: SessionStatus
+  createdAt: string
+  updatedAt: string
+}
+
+export interface SessionSummary extends Session { segmentCount: number }
+
+export interface Material {
+  id: string
+  name: string
+  mediaPath: string
+  mediaType: 'audio' | 'video'
+  durationMs: number
+  sizeBytes: number
+  folderId: string
+  isDeleted: boolean
+  deletedAt: string | null
+  createdAt: string
+}
+
+export interface MaterialFolder {
+  id: string
+  name: string
+  isDeleted: boolean
+  deletedAt: string | null
+  createdAt: string
+  materialCount: number
+  sizeBytes: number
+}
+
+export interface MaterialTrash {
+  folders: MaterialFolder[]
+  materials: Material[]
+}
+
+export interface MaterialListing extends MaterialTrash {
+  folder: MaterialFolder | null
+  trashCount: number
+}
+
+export interface Segment {
+  id: string
+  sessionId: string
+  seqIndex: number
+  sourceStartMs: number
+  sourceEndMs: number
+  sourceText: string
+  targetAudioPath: string
+  targetDurationMs: number
+  targetText: string
+  asrStatus: ASRState
+  aiFeedbackJson: string
+  createdAt: string
+}
+
+export interface LLMProfile {
+  id: string
+  name: string
+  protocol: Protocol
+  baseUrl: string
+  apiKey: string
+  modelName: string
+  maxContextTokens: number
+  contextWindowSegments: number
+  temperature: number
+  maxOutputTokens: number
+  isDefault: boolean
+}
+
+export interface PromptTemplate {
+  id: string
+  name: string
+  systemPrompt: string
+  userPromptTemplate: string
+  isDefault: boolean
+}
+
+export type ASRModelStatus = 'not_installed' | 'downloading' | 'extracting' | 'ready' | 'error'
+export type ASRDownloadSource = 'default' | 'mirror'
+
+export interface ASRDownloadProgress {
+  modelId: string
+  phase: Exclude<ASRModelStatus, 'not_installed'>
+  downloadedBytes: number
+  totalBytes: number
+  percent: number
+  bytesPerSecond: number
+  errorMsg: string
+}
+
+export interface ASRModelInfo {
+  id: string
+  name: string
+  description: string
+  status: ASRModelStatus
+  isActive: boolean
+  modelDir: string
+  errorMsg: string
+  progress: ASRDownloadProgress | null
+}
+
+export type ReviewStage = 'idle' | 'merging_audio' | 'awaiting_model' | 'transcribing' | 'completed' | 'error' | 'canceled'
+
+export interface ReviewProgress {
+  sessionId: string
+  stage: ReviewStage
+  modelId: string
+  modelName: string
+  completedSegments: number
+  totalSegments: number
+  percent: number
+  mergedAudioPath: string
+  errorMsg: string
+}
+
+export interface FeedbackIssue {
+  sourceSnippet: string
+  targetSnippet: string
+  explanation: string
+}
+
+export interface AIFeedback {
+  score: number
+  omissions: FeedbackIssue[]
+  mistranslations: FeedbackIssue[]
+  deliverySuggestions: string[]
+  referenceTranslation: string
+}
+
+interface Services {
+  SessionService: {
+    PickMedia(): Promise<string>
+    CreateSession(path: string): Promise<Session>
+    CreateSessionFromMaterial(materialID: string): Promise<Session>
+    RestartPractice(sessionID: string): Promise<Session>
+    GetSession(id: string): Promise<Session>
+    ListSessions(): Promise<SessionSummary[]>
+    DeleteSession(id: string): Promise<void>
+    FinishSession(id: string): Promise<Session>
+    Waveform(id: string): Promise<number[]>
+    SourceURL(id: string): Promise<string>
+    CompatibleSource(id: string): Promise<string>
+  }
+  MaterialService: {
+    PickMediaFiles(): Promise<string[]>
+    ImportMaterial(path: string, folderID: string): Promise<Material>
+    CreateFolder(name: string): Promise<MaterialFolder>
+    RenameFolder(id: string, newName: string): Promise<MaterialFolder>
+    ListMaterialsAndFolders(folderID: string): Promise<MaterialListing>
+    MoveMaterialToFolder(materialID: string, targetFolderID: string): Promise<void>
+    SoftDeleteMaterial(id: string): Promise<void>
+    SoftDeleteFolder(id: string): Promise<void>
+    SoftDeleteAllMaterials(): Promise<void>
+    ListTrash(): Promise<MaterialTrash>
+    RestoreMaterial(id: string): Promise<void>
+    RestoreFolder(id: string): Promise<void>
+    PermanentDeleteMaterial(id: string): Promise<void>
+    PermanentDeleteFolder(id: string): Promise<void>
+    EmptyTrash(): Promise<void>
+    AutoCleanExpiredTrash(): Promise<void>
+  }
+  SegmentService: {
+    ListSegments(sessionID: string): Promise<Segment[]>
+    GetCuePoints(sessionID: string): Promise<number[]>
+    SetCuePoints(sessionID: string, times: number[]): Promise<number[]>
+    SaveRecording(sessionID: string, start: number, end: number, wav: string): Promise<Segment>
+    RecordingURL(id: string): Promise<string>
+  }
+  ASRModelManager: {
+    ListASRModels(): Promise<ASRModelInfo[]>
+    DownloadAndEnableASRModel(id: string, mirror: ASRDownloadSource): Promise<void>
+    CancelASRModelDownload(id: string): Promise<void>
+    SetActiveASRModel(id: string): Promise<void>
+    DeleteASRModel(id: string): Promise<void>
+  }
+  ReviewService: {
+    ProcessSessionForReview(sessionID: string): Promise<void>
+    GetReviewProgress(sessionID: string): Promise<ReviewProgress>
+    CancelReviewProcessing(): Promise<void>
+  }
+  ConfigService: {
+    ListLLMProfiles(): Promise<LLMProfile[]>
+    GetLLMProfile(id: string): Promise<LLMProfile>
+    SaveLLMProfile(profile: LLMProfile): Promise<LLMProfile>
+    DeleteLLMProfile(id: string): Promise<void>
+    ListPromptTemplates(): Promise<PromptTemplate[]>
+    GetPromptTemplate(id: string): Promise<PromptTemplate>
+    SavePromptTemplate(template: PromptTemplate): Promise<PromptTemplate>
+    DeletePromptTemplate(id: string): Promise<void>
+  }
+  LLMService: {
+    ListModels(profile: LLMProfile): Promise<string[]>
+    TestConnection(profile: LLMProfile): Promise<string>
+    AnalyzeSegment(segmentID: string, profileID: string, templateID: string): Promise<Segment>
+  }
+  ExportService: {
+    ExportAudio(sessionID: string, format: 'mp3' | 'wav'): Promise<string>
+    ExportMarkdown(sessionID: string): Promise<string>
+    ExportMergedAudio(sessionID: string): Promise<string>
+  }
+}
+
+declare global {
+  interface Window {
+    go: { service: Services }
+    runtime: {
+      EventsOn<T>(event: string, callback: (data: T) => void): () => void
+      OnFileDrop(callback: (x: number, y: number, paths: string[]) => void, useDropTarget: boolean): void
+      OnFileDropOff(): void
+      WindowSetDarkTheme(): void
+      WindowSetLightTheme(): void
+      BrowserOpenURL(url: string): void
+    }
+  }
+}
+
+export function services(): Services {
+  if (!window.go?.service) throw new Error('请从 Wails 桌面应用打开交传练习室。')
+  return window.go.service
+}
+
+const reviewStarts = new Set<Promise<void>>()
+
+export async function startReviewProcessing(sessionID: string) {
+  const request = services().ReviewService.ProcessSessionForReview(sessionID)
+  reviewStarts.add(request)
+  try { await request }
+  finally { reviewStarts.delete(request) }
+}
+
+export async function cancelReviewBeforePractice() {
+  await Promise.allSettled(reviewStarts)
+  await services().ReviewService.CancelReviewProcessing()
+}
+
+export const sessionLabel: Record<SessionStatus, string> = {
+  draft: '待开始', practicing: '练习中', completed: '已完成',
+}
+
+export const asrLabel: Record<ASRState, string> = {
+  pending: '待识别', processing: '识别中', done: '已识别', failed: '识别失败',
+}
+
+export const protocolLabel: Record<Protocol, string> = {
+  openai: 'OpenAI 兼容', openai_responses: 'OpenAI Responses',
+  anthropic: 'Anthropic', gemini: 'Google Gemini', ollama: 'Ollama',
+}
+
+export function errorText(error: unknown) {
+  return error instanceof Error ? error.message : String(error)
+}
+
+export function clock(ms: number, fractions = false) {
+  const seconds = Math.floor(Math.max(0, ms) / 1000)
+  const part = (value: number) => String(value).padStart(2, '0')
+  const hours = seconds >= 3600 ? `${part(Math.floor(seconds / 3600))}:` : ''
+  const centis = fractions ? `.${part(Math.floor(Math.max(0, ms) % 1000 / 10))}` : ''
+  return `${hours}${part(Math.floor(seconds / 60) % 60)}:${part(seconds % 60)}${centis}`
+}
+
+export function mergeSegment(segments: Segment[], current: Segment) {
+  return [...segments.filter(segment => segment.id !== current.id), current].sort((a, b) => a.seqIndex - b.seqIndex)
+}

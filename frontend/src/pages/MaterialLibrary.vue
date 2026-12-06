@@ -1,0 +1,461 @@
+<script setup lang="ts">
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { Archive, AudioLines, ChevronRight, CircleCheck, Clock3, Film, Folder, FolderPlus, LoaderCircle, Pencil, Play, RotateCcw, Trash2, TriangleAlert, Upload } from 'lucide-vue-next'
+import { clock, errorText, services, type Material, type MaterialFolder, type MaterialListing, type MaterialTrash, type Session } from '../api'
+
+const emit = defineEmits<{ practice: [session: Session] }>()
+const listing = ref<MaterialListing>({ folder: null, folders: [], materials: [], trashCount: 0 })
+const trash = ref<MaterialTrash>({ folders: [], materials: [] })
+const inTrash = ref(false)
+const pending = ref('')
+const error = ref('')
+const message = ref('')
+const dragging = ref<Material>()
+const dropTarget = ref<string | null>(null)
+const dialog = ref<HTMLDialogElement>()
+const dialogError = ref('')
+const folderName = ref('')
+const now = ref(Date.now())
+let mounted = true
+let cleanupRefreshQueued = false
+let offTrashCleaned: (() => void) | undefined
+let clockTimer: number | undefined
+
+type DialogRequest = { kind: 'folder'; folder?: MaterialFolder } | {
+  kind: 'confirm'
+  title: string
+  description: string
+  label: string
+  perform: () => Promise<void>
+}
+const request = ref<DialogRequest>()
+const internalDrag = 'application/x-ci-trainer-material'
+const dayMs = 24 * 60 * 60 * 1000
+const trashRetentionMs = 7 * dayMs
+const folderID = computed(() => listing.value.folder?.id ?? '')
+const trashItems = computed(() => [
+  ...trash.value.folders.map(item => ({ kind: 'folder' as const, item })),
+  ...trash.value.materials.map(item => ({ kind: 'material' as const, item })),
+].map(row => {
+  const timestamp = Date.parse(row.item.deletedAt ?? '')
+  return { ...row, deletedAt: Number.isFinite(timestamp) ? timestamp : null }
+}).sort((a, b) => (b.deletedAt ?? -Infinity) - (a.deletedAt ?? -Infinity)))
+const dates = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' })
+const sizes = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 1 })
+
+function daysRemaining(deletedAt: number | null) {
+  if (deletedAt === null) return '—'
+  const days = Math.ceil((deletedAt + trashRetentionMs - now.value) / dayMs)
+  return days > 0 ? `${days} 天后清除` : '即将清除'
+}
+
+function formatSize(bytes: number) {
+  if (bytes < 1024) return `${bytes} B`
+  const units = ['B', 'KB', 'MB', 'GB', 'TB']
+  const unit = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1)
+  return `${sizes.format(bytes / 1024 ** unit)} ${units[unit]}`
+}
+
+async function loadFolder(id = folderID.value) {
+  listing.value = await services().MaterialService.ListMaterialsAndFolders(id)
+  inTrash.value = false
+}
+
+async function loadTrash() {
+  trash.value = await services().MaterialService.ListTrash()
+  now.value = Date.now()
+  inTrash.value = true
+}
+
+function finishPending() {
+  pending.value = ''
+  if (cleanupRefreshQueued) void refreshAfterCleanup()
+}
+
+async function refreshAfterCleanup() {
+  if (!mounted || pending.value) return
+  cleanupRefreshQueued = false
+  pending.value = '正在更新回收站…'
+  try {
+    if (inTrash.value) await loadTrash()
+    else {
+      const { trashCount } = await services().MaterialService.ListMaterialsAndFolders(folderID.value)
+      listing.value.trashCount = trashCount
+    }
+  } catch (cause) {
+    if (!error.value) error.value = errorText(cause)
+  } finally { finishPending() }
+}
+
+async function run(label: string, perform: () => Promise<void>, report = error) {
+  if (pending.value) return
+  pending.value = label
+  error.value = ''
+  message.value = ''
+  report.value = ''
+  try { await perform() }
+  catch (cause) { (dialog.value?.open ? report : error).value = errorText(cause) }
+  finally { finishPending() }
+}
+
+function openFolder(id: string) {
+  clearDrag()
+  return run('正在读取素材…', () => loadFolder(id))
+}
+
+function openTrash() {
+  clearDrag()
+  return run('正在读取回收站…', loadTrash)
+}
+
+async function importIntoFolder(paths: string[]) {
+  const unique = [...new Set(paths)]
+  if (!unique.length) return
+  const id = folderID.value
+  const failures: string[] = []
+  for (const path of unique) {
+    try { await services().MaterialService.ImportMaterial(path, id) }
+    catch (cause) { failures.push(`${path.split(/[/\\]/).pop()}：${errorText(cause)}`) }
+  }
+  await loadFolder(id)
+  const imported = unique.length - failures.length
+  if (imported) message.value = `已导入 ${imported} 个素材。`
+  if (failures.length) error.value = failures.join('\n')
+}
+
+function importFiles(paths: string[]) {
+  if (inTrash.value || dialog.value?.open || !paths.length) return
+  return run('正在导入素材…', () => importIntoFolder(paths))
+}
+
+function pickFiles() {
+  return run('正在导入素材…', async () => importIntoFolder((await services().MaterialService.PickMediaFiles()) ?? []))
+}
+
+defineExpose({ importFiles })
+
+function practice(material: Material) {
+  return run('正在打开练习室…', async () => {
+    const session = await services().SessionService.CreateSessionFromMaterial(material.id)
+    if (mounted) emit('practice', session)
+  })
+}
+
+function beginDrag(event: DragEvent, material: Material) {
+  if (pending.value || !event.dataTransfer) { event.preventDefault(); return }
+  event.dataTransfer.setData(internalDrag, material.id)
+  event.dataTransfer.effectAllowed = 'move'
+  dragging.value = material
+}
+
+function clearDrag() {
+  dragging.value = undefined
+  dropTarget.value = null
+}
+
+function canDrop(event: DragEvent, id: string) {
+  return !pending.value && dragging.value && dragging.value.folderId !== id && event.dataTransfer?.types.includes(internalDrag)
+}
+
+function dragOver(event: DragEvent, id: string) {
+  if (!canDrop(event, id)) return
+  event.preventDefault()
+  event.stopPropagation()
+  if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
+  dropTarget.value = id
+}
+
+function dragLeave(event: DragEvent, id: string) {
+  const container = event.currentTarget
+  if (container instanceof Node && event.relatedTarget instanceof Node && container.contains(event.relatedTarget)) return
+  if (dropTarget.value === id) dropTarget.value = null
+}
+
+function dropMaterial(event: DragEvent, id: string) {
+  if (!canDrop(event, id)) return
+  event.preventDefault()
+  event.stopPropagation()
+  const materialID = event.dataTransfer?.getData(internalDrag)
+  const isCurrent = materialID && materialID === dragging.value?.id
+  clearDrag()
+  if (!isCurrent) return
+  const destination = id ? listing.value.folders.find(folder => folder.id === id)?.name : '全部素材'
+  return run('正在移动素材…', async () => {
+    await services().MaterialService.MoveMaterialToFolder(materialID, id)
+    await loadFolder()
+    message.value = destination ? `已移动到「${destination}」。` : '素材已移动。'
+  })
+}
+
+async function showDialog(next: DialogRequest) {
+  if (pending.value || dialog.value?.open) return
+  request.value = next
+  dialogError.value = ''
+  await nextTick()
+  if (mounted) dialog.value?.showModal()
+}
+
+function closeDialog() {
+  if (!pending.value) dialog.value?.close()
+}
+
+function editFolder(folder?: MaterialFolder) {
+  folderName.value = folder?.name ?? ''
+  return showDialog({ kind: 'folder', folder })
+}
+
+async function confirmDialog() {
+  const current = request.value
+  if (!current) return
+  if (current.kind === 'folder') {
+    const name = folderName.value.trim()
+    if (!name) { dialogError.value = '请输入文件夹名称。'; return }
+    await run('正在保存文件夹…', async () => {
+      const api = services().MaterialService
+      if (current.folder) await api.RenameFolder(current.folder.id, name)
+      else await api.CreateFolder(name)
+      dialog.value?.close()
+      await loadFolder('')
+      message.value = current.folder ? '文件夹名称已更新。' : '文件夹已创建。'
+    }, dialogError)
+  } else {
+    await run('正在处理…', current.perform, dialogError)
+  }
+}
+
+function moveToTrash(kind: 'folder' | 'material', item: Material | MaterialFolder) {
+  return showDialog({
+    kind: 'confirm', title: '移入回收站？', label: '移入回收站',
+    description: kind === 'folder' ? `「${item.name}」及其中的素材将移入回收站。` : `「${item.name}」将移入回收站。`,
+    perform: async () => {
+      const api = services().MaterialService
+      if (kind === 'folder') await api.SoftDeleteFolder(item.id)
+      else await api.SoftDeleteMaterial(item.id)
+      await loadFolder()
+      dialog.value?.close()
+      message.value = '已移入回收站。'
+    },
+  })
+}
+
+function clearLibrary() {
+  return showDialog({
+    kind: 'confirm', title: '清空素材库？', label: '全部移入回收站',
+    description: '确定要将所有素材和文件夹移入回收站吗？你可以在回收站恢复它们。',
+    perform: async () => {
+      await services().MaterialService.SoftDeleteAllMaterials()
+      await loadFolder('')
+      dialog.value?.close()
+      message.value = '所有素材和文件夹已移入回收站。'
+    },
+  })
+}
+
+function restore(kind: 'folder' | 'material', id: string) {
+  return run('正在恢复…', async () => {
+    const api = services().MaterialService
+    if (kind === 'folder') await api.RestoreFolder(id)
+    else await api.RestoreMaterial(id)
+    await loadTrash()
+    message.value = '已恢复到素材库。'
+  })
+}
+
+const permanentWarning = '彻底删除后将清理软件托管的本地音视频文件，且无法恢复。使用这些素材的历史练习可能无法回听原声。'
+
+function permanentlyDelete(kind: 'folder' | 'material', item: Material | MaterialFolder) {
+  const target = kind === 'folder' ? `「${item.name}」及其中的素材` : `「${item.name}」`
+  return showDialog({
+    kind: 'confirm', title: '彻底删除？', label: '彻底删除', description: `${target}将被彻底删除。${permanentWarning}`,
+    perform: async () => {
+      const api = services().MaterialService
+      if (kind === 'folder') await api.PermanentDeleteFolder(item.id)
+      else await api.PermanentDeleteMaterial(item.id)
+      await loadTrash()
+      dialog.value?.close()
+      message.value = '已彻底删除。'
+    },
+  })
+}
+
+function emptyTrash() {
+  return showDialog({
+    kind: 'confirm', title: '清空回收站？', label: '清空回收站', description: permanentWarning,
+    perform: async () => {
+      await services().MaterialService.EmptyTrash()
+      await loadTrash()
+      dialog.value?.close()
+      message.value = '回收站已清空。'
+    },
+  })
+}
+
+onMounted(() => {
+  offTrashCleaned = window.runtime?.EventsOn?.('materials:trash-cleaned', () => {
+    cleanupRefreshQueued = true
+    void refreshAfterCleanup()
+  })
+  clockTimer = window.setInterval(() => {
+    if (inTrash.value) now.value = Date.now()
+  }, 60_000)
+  void openFolder('')
+})
+onBeforeUnmount(() => {
+  mounted = false
+  offTrashCleaned?.()
+  window.clearInterval(clockTimer)
+})
+</script>
+
+<template>
+  <div class="page-wrap">
+    <header class="mb-5 flex flex-wrap items-center justify-between gap-3">
+      <h1 class="page-title">{{ inTrash ? '回收站' : '素材库' }}</h1>
+      <button v-if="inTrash" type="button" class="btn-danger" :disabled="!!pending || !trashItems.length" @click="emptyTrash">
+        <Trash2 :size="16" />清空回收站
+      </button>
+      <button v-else type="button" class="btn" :disabled="!!pending" @click="openTrash">
+        <Trash2 :size="16" />回收站<span class="pill number px-2 py-0.5">{{ listing.trashCount }}</span>
+      </button>
+    </header>
+
+    <div class="divider mb-5 flex flex-wrap items-center justify-between gap-x-4 gap-y-3 border-b pb-4">
+      <nav aria-label="素材库路径" class="flex min-w-0 items-center gap-1.5 text-sm">
+        <button type="button" class="btn-ghost drop-destination min-w-fit px-2.5" :class="{ 'drop-active': dropTarget === '' }"
+          :disabled="!!pending" :aria-current="!inTrash && !listing.folder ? 'page' : undefined" @click="openFolder('')"
+          @dragenter="dragOver($event, '')" @dragover="dragOver($event, '')" @dragleave="dragLeave($event, '')" @drop="dropMaterial($event, '')">全部素材</button>
+        <template v-if="inTrash || listing.folder">
+          <ChevronRight :size="14" class="quiet shrink-0" />
+          <span class="truncate px-1 font-semibold" aria-current="page" :title="inTrash ? '回收站' : listing.folder?.name">{{ inTrash ? '回收站' : listing.folder?.name }}</span>
+        </template>
+      </nav>
+      <div v-if="!inTrash" class="flex flex-wrap items-center gap-2">
+        <button type="button" class="btn-primary dropzone" :disabled="!!pending" title="导入素材或拖入本地音视频" @click="pickFiles">
+          <Upload :size="16" />导入素材
+        </button>
+        <button type="button" class="btn" :disabled="!!pending" @click="editFolder()"><FolderPlus :size="16" />新建文件夹</button>
+        <button type="button" class="btn-danger" :disabled="!!pending || (!listing.folder && !listing.folders.length && !listing.materials.length)" @click="clearLibrary">
+          <Trash2 :size="16" />清空素材库
+        </button>
+      </div>
+    </div>
+
+    <p v-if="inTrash" class="notice-info mb-4"><Clock3 :size="17" class="mt-0.5 shrink-0" />回收站中的文件最多保留 7 天，到期后将自动彻底删除。</p>
+    <p v-if="error" class="notice-error mb-4" role="alert"><TriangleAlert :size="17" class="shrink-0" /><span class="whitespace-pre-line">{{ error }}</span></p>
+    <p v-if="pending || message" class="mb-4 flex min-h-6 items-center gap-2 text-sm" role="status">
+      <LoaderCircle v-if="pending" :size="16" class="accent animate-spin" />
+      <CircleCheck v-else :size="16" class="text-[rgb(var(--positive))]" />
+      {{ pending || message }}
+    </p>
+
+    <template v-if="inTrash">
+      <div v-if="!trashItems.length" class="surface flex min-h-40 flex-col items-center justify-center gap-3 px-5 py-6 text-center">
+        <Trash2 :size="24" class="quiet" :stroke-width="1.55" />
+        <p class="font-medium">回收站为空</p>
+      </div>
+      <div v-else class="surface overflow-x-auto">
+        <table class="w-full min-w-[740px] table-fixed text-left" aria-label="回收站项目">
+          <thead class="divider border-b bg-[rgb(var(--subtle))]">
+            <tr>
+              <th scope="col" class="px-4 py-3 font-medium">名称</th>
+              <th scope="col" class="w-20 px-2 py-3 font-medium">类型</th>
+              <th scope="col" class="w-36 px-2 py-3 font-medium">删除时间</th>
+              <th scope="col" class="w-24 px-2 py-3 font-medium">自动清除</th>
+              <th scope="col" class="w-24 px-2 py-3 font-medium">占用大小</th>
+              <th scope="col" class="w-48 px-4 py-3 text-right font-medium">操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="{ kind, item, deletedAt } in trashItems" :key="`${kind}-${item.id}`" class="divider border-b last:border-b-0">
+              <th scope="row" class="px-4 py-3 font-medium">
+                <span class="flex min-w-0 items-center gap-2.5"><Folder v-if="kind === 'folder'" :size="17" class="accent shrink-0" /><Film v-else-if="item.mediaType === 'video'" :size="17" class="quiet shrink-0" /><AudioLines v-else :size="17" class="quiet shrink-0" /><span class="truncate" :title="item.name">{{ item.name }}</span></span>
+              </th>
+              <td class="muted px-2 py-3 text-xs">{{ kind === 'folder' ? '文件夹' : item.mediaType === 'video' ? '视频' : '音频' }}</td>
+              <td class="muted px-2 py-3 text-xs"><time v-if="deletedAt !== null" :datetime="item.deletedAt ?? undefined">{{ dates.format(deletedAt) }}</time><span v-else>—</span></td>
+              <td class="muted whitespace-nowrap px-2 py-3 text-xs">{{ daysRemaining(deletedAt) }}</td>
+              <td class="muted number whitespace-nowrap px-2 py-3 text-xs">{{ formatSize(item.sizeBytes) }}</td>
+              <td class="whitespace-nowrap px-4 py-3">
+                <div class="flex justify-end gap-1">
+                  <button type="button" class="btn-ghost px-2.5" :disabled="!!pending" :aria-label="`恢复 ${item.name}`" @click="restore(kind, item.id)"><RotateCcw :size="14" />恢复</button>
+                  <button type="button" class="btn-danger px-2.5" :disabled="!!pending" :aria-label="`彻底删除 ${item.name}`" @click="permanentlyDelete(kind, item)">彻底删除</button>
+                </div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </template>
+
+    <template v-else>
+      <div v-if="!listing.folders.length && !listing.materials.length && !pending" class="surface dropzone empty-drop flex min-h-48 flex-col items-center justify-center gap-2.5 px-5 py-6 text-center">
+        <Archive v-if="!listing.folder" :size="25" class="quiet" :stroke-width="1.55" />
+        <Folder v-else :size="25" class="quiet" :stroke-width="1.55" />
+        <p class="font-medium">{{ listing.folder ? '文件夹为空' : '暂无素材' }}</p>
+        <p class="quiet text-xs">将本地音视频拖到这里，或选择「导入素材」。</p>
+      </div>
+      <ul v-else class="grid gap-3 sm:grid-cols-2 xl:grid-cols-3" aria-label="素材和文件夹">
+        <li v-for="folder in listing.folders" :key="folder.id" class="surface drop-destination flex min-w-0 flex-col p-3"
+          :class="{ 'drop-active': dropTarget === folder.id }" @dragenter="dragOver($event, folder.id)" @dragover="dragOver($event, folder.id)"
+          @dragleave="dragLeave($event, folder.id)" @drop="dropMaterial($event, folder.id)">
+          <button type="button" class="folder-open flex w-full min-w-0 items-center gap-3 rounded-xl px-2 py-2 text-left" :disabled="!!pending"
+            :aria-label="`打开文件夹 ${folder.name}`" @click="openFolder(folder.id)">
+            <span class="accent flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-indigo-500/10"><Folder :size="22" /></span>
+            <span class="min-w-0 flex-1">
+              <span class="block truncate font-semibold" :title="folder.name">{{ folder.name }}</span>
+              <span class="quiet mt-1 block text-xs">{{ folder.materialCount }} 个素材<span class="px-1.5">·</span><span class="number">{{ formatSize(folder.sizeBytes) }}</span></span>
+            </span>
+            <ChevronRight :size="16" class="quiet shrink-0" />
+          </button>
+          <div class="mt-2 flex items-center justify-end gap-1">
+            <button type="button" class="icon-btn" :disabled="!!pending" :aria-label="`重命名 ${folder.name}`" title="重命名文件夹" @click="editFolder(folder)"><Pencil :size="16" /></button>
+            <button type="button" class="icon-btn hover:text-rose-500" :disabled="!!pending" :aria-label="`将文件夹 ${folder.name} 移入回收站`" title="将文件夹移入回收站" @click="moveToTrash('folder', folder)"><Trash2 :size="16" /></button>
+          </div>
+        </li>
+        <li v-for="material in listing.materials" :key="material.id" class="surface flex min-w-0 flex-col p-3"
+          :class="{ 'cursor-grab': !pending, 'opacity-50': dragging?.id === material.id }"
+          :draggable="!pending" @dragstart="beginDrag($event, material)" @dragend="clearDrag">
+          <div class="flex min-w-0 items-center gap-3 px-2 py-2">
+            <span class="muted flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-[rgb(var(--subtle))]"><Film v-if="material.mediaType === 'video'" :size="21" /><AudioLines v-else :size="21" /></span>
+            <div class="min-w-0 flex-1">
+              <h2 class="truncate font-semibold" :title="material.name">{{ material.name }}</h2>
+              <p class="quiet mt-1 flex flex-wrap items-center gap-x-2 text-xs"><span>{{ material.mediaType === 'video' ? '视频' : '音频' }}</span><span class="number">{{ clock(material.durationMs) }}</span><span class="number">{{ formatSize(material.sizeBytes) }}</span></p>
+            </div>
+          </div>
+          <div class="mt-2 flex items-center justify-between gap-2">
+            <button type="button" class="btn" :disabled="!!pending" @click="practice(material)"><Play :size="15" />开始练习</button>
+            <button type="button" class="icon-btn hover:text-rose-500" :disabled="!!pending" :aria-label="`将素材 ${material.name} 移入回收站`" title="将素材移入回收站" @click="moveToTrash('material', material)"><Trash2 :size="16" /></button>
+          </div>
+        </li>
+      </ul>
+    </template>
+
+    <dialog ref="dialog" aria-labelledby="material-dialog-title" :aria-describedby="request?.kind === 'confirm' ? 'material-dialog-description' : undefined"
+      class="surface m-auto w-[min(460px,calc(100vw-32px))] p-6 text-[rgb(var(--text))] backdrop:bg-black/60" @cancel.prevent="closeDialog">
+      <form v-if="request" @submit.prevent="confirmDialog">
+        <h2 id="material-dialog-title" class="text-lg font-semibold">{{ request.kind === 'confirm' ? request.title : request.folder ? '重命名文件夹' : '新建文件夹' }}</h2>
+        <label v-if="request.kind === 'folder'" class="form-label mt-4">
+          文件夹名称<input v-model="folderName" class="field" type="text" autocomplete="off" autofocus :disabled="!!pending" required />
+        </label>
+        <p v-else id="material-dialog-description" class="muted mt-3 break-words leading-relaxed">{{ request.description }}</p>
+        <p v-if="dialogError" class="notice-error mt-4" role="alert"><TriangleAlert :size="16" class="shrink-0" />{{ dialogError }}</p>
+        <div class="mt-6 flex justify-end gap-2">
+          <button type="button" class="btn" :autofocus="request.kind === 'confirm'" :disabled="!!pending" @click="closeDialog">取消</button>
+          <button type="submit" :class="request.kind === 'confirm' ? 'btn-danger' : 'btn-primary'" :disabled="!!pending">
+            {{ pending ? '处理中…' : request.kind === 'confirm' ? request.label : '保存' }}
+          </button>
+        </div>
+      </form>
+    </dialog>
+  </div>
+</template>
+
+<style scoped>
+.folder-open:not(:disabled):hover { background: rgb(var(--raised)); }
+.drop-destination { transition: border-color 150ms, box-shadow 150ms; }
+.drop-active {
+  border-color: rgb(var(--accent));
+  box-shadow: inset 0 0 0 1px rgb(var(--accent)), 0 0 0 3px rgb(var(--accent) / .16);
+  background: rgb(var(--accent) / .09);
+}
+.empty-drop.wails-drop-target-active { background: rgb(var(--accent) / .09); }
+</style>

@@ -1,0 +1,136 @@
+name: Build desktop packages
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows x64 packages
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      CGO_ENABLED: '1'
+      CC: gcc
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install the MinGW compiler
+        id: msys2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          install: mingw-w64-ucrt-x86_64-gcc
+      - name: Configure MinGW and NSIS
+        shell: pwsh
+        env:
+          MSYS2_ROOT: ${{ steps.msys2.outputs.msys2-location }}
+        run: |
+          $gccBin = Join-Path $env:MSYS2_ROOT 'ucrt64/bin'
+          if (!(Test-Path -LiteralPath (Join-Path $gccBin 'gcc.exe'))) { throw 'MinGW GCC was not installed.' }
+          $gccBin >> $env:GITHUB_PATH
+          if (!(Get-Command makensis.exe -ErrorAction SilentlyContinue)) {
+            $nsisBin = Join-Path ${env:ProgramFiles(x86)} 'NSIS'
+            if (!(Test-Path -LiteralPath (Join-Path $nsisBin 'makensis.exe'))) {
+              choco install nsis --yes --no-progress
+              if ($LASTEXITCODE -ne 0) { throw "NSIS installation failed with exit code $LASTEXITCODE." }
+            }
+            if (!(Test-Path -LiteralPath (Join-Path $nsisBin 'makensis.exe'))) { throw 'makensis.exe was not installed.' }
+            $nsisBin >> $env:GITHUB_PATH
+          }
+      - name: Install Wails CLI
+        shell: pwsh
+        run: |
+          $version = go list -m -f '{{.Version}}' github.com/wailsapp/wails/v2
+          if ($LASTEXITCODE -ne 0) { throw 'Could not find the Wails version in go.mod.' }
+          go install "github.com/wailsapp/wails/v2/cmd/wails@$version"
+          if ($LASTEXITCODE -ne 0) { throw 'Wails CLI installation failed.' }
+          $goBin = go env GOBIN
+          if (!$goBin) { $goBin = Join-Path (go env GOPATH) 'bin' }
+          $goBin >> $env:GITHUB_PATH
+      - name: Build portable ZIP and NSIS installer
+        shell: pwsh
+        run: ./scripts/build-windows.ps1 -ReleaseDirectory build/release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CI_EXP_plus-windows-amd64
+          path: |
+            build/release/CI_EXP_plus-windows-amd64-portable.zip
+            build/release/CI_EXP_plus-windows-amd64-installer.exe
+          if-no-files-found: error
+          compression-level: 0
+
+  build-macos:
+    name: Build macOS packages
+    runs-on: macos-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install Wails CLI
+        shell: bash
+        run: |
+          version=$(go list -m -f '{{.Version}}' github.com/wailsapp/wails/v2)
+          go install "github.com/wailsapp/wails/v2/cmd/wails@$version"
+          go_bin=$(go env GOBIN)
+          if [[ -z "$go_bin" ]]; then go_bin="$(go env GOPATH)/bin"; fi
+          echo "$go_bin" >> "$GITHUB_PATH"
+      - name: Build portable app ZIP and installer DMG
+        shell: bash
+        run: bash scripts/build-macos.sh build/release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CI_EXP_plus-macos
+          path: |
+            build/release/CI_EXP_plus-macos-portable.zip
+            build/release/CI_EXP_plus-macos-installer.dmg
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    name: Publish GitHub Release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [build-windows, build-macos]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: CI_EXP_plus-*
+          merge-multiple: true
+          path: release
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            release/CI_EXP_plus-windows-amd64-portable.zip
+            release/CI_EXP_plus-windows-amd64-installer.exe
+            release/CI_EXP_plus-macos-portable.zip
+            release/CI_EXP_plus-macos-installer.dmg

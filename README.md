@@ -1,0 +1,60 @@
+# 交传练习室
+
+使用 Wails v2、Go、Vue 3、TypeScript 和 Tailwind CSS 构建的本地交替传译练习软件。原文始终保留为导入时的完整文件。每段译文保存为独立的 16 kHz 单声道 WAV，SQLite 记录与之对应的原文时间范围和复盘文稿。
+
+## 使用
+
+可以在 [GitHub Releases](https://github.com/x0fun1/CI_EXP_plus/releases) 下载便携版或安装版。各发行包都包含 SenseVoice 所需的本地运行库；两款模型的权重在设置中按需下载，保存在应用数据目录。
+
+Windows 需要 WebView2。请将 `ffmpeg.exe` 和 `ffprobe.exe` 加入 `PATH`，或放在 `CITrainer.exe` 同一目录。macOS 可以用 `brew install ffmpeg` 安装所需的两个工具。便携 ZIP 解压后保留其中的程序和运行库；使用 macOS DMG 时，将应用拖到 Applications。macOS 的 CI 构建使用临时签名，未提交 Apple 公证。
+
+1. 在「素材库」导入音视频，再从素材卡片点击「开始练习」。也可以在工作台拖入音视频，直接开始练习。新导入的文件会复制到应用数据目录的 `materials/`。
+2. 在练习室选择「实时盲听」或「预设打点」。预设模式下打开「在波形上打点」，点击添加，拖动虚线调整，或用下方的按钮删除。播放时按 **Space** 暂停原文并开始口译。播放到预设打点或原声末尾也会自动开始录音。
+3. 按 **Enter** 保存译文录音，自动接着播放下一段。工作台可以续练已经保存的场次。点击「结束练习并进入复盘」后，软件先按「原文 1 → 译文 1 → 原文 2 → 译文 2」的顺序生成融合 WAV，再用当前本地模型识别。
+4. 在复盘页点击任一段的原文或译文回听。已完成的场次可点击「重新练习」，带着素材保存的预设打点进入新场次。在设置中填写诊断模型后，可以用默认模板或自定义模板诊断本段或全文。复盘页可导出融合 WAV、完整译文 MP3 或 WAV，以及 Markdown。
+
+应用支持 MP3、WAV、M4A、FLAC、MP4、MKV、WebM 等素材。原文件采用流式播放。如果系统 WebView 无法直接解码，程序会用 FFmpeg 生成本地播放缓存，首次转换时需要等待。
+
+## 素材库和回收站
+
+- 在根目录将素材卡片拖到文件夹上归类。在文件夹内将卡片拖到面包屑的「全部素材」，即可移回根目录。
+- 「清空素材库」把所有素材和文件夹移入回收站。恢复文件夹会恢复当时随它一起移入回收站的素材。单独恢复素材时，如果原文件夹仍在回收站或已删除，素材会回到根目录。
+- 文件和文件夹移入回收站满 7 天后即可自动清理。应用启动时检查一次，运行期间每 6 小时再检查一次。
+- 「彻底删除」和「清空回收站」会移除应用托管的文件。历史练习的录音、文稿和打点仍保存在场次里，但可能无法回听已彻底删除的原声。升级前创建的场次继续读取原来的文件路径。
+
+## 本地识别与诊断
+
+- 在「设置 → 本地语音识别」选择 SenseVoice-Small（安装约 240 MB）或网易有道 Confucius4-R2T2（安装约 1.5 GB），点击「一键下载并启用」。软件校验下载文件并安装到 `models/sense-voice-small` 或 `models/youdao-r2t2`。默认源为发布方的 GitHub / Hugging Face；国内镜像使用 HF-Mirror 或 ModelScope，随有道模型安装的 CPU 运行时仍来自 GitHub。旧版已配置的 SenseVoice 可在首次安装时复制到新目录。
+- 录音保存时不启动识别。进入已完成场次的复盘后会自动处理；未启用模型时，仍可生成并导出融合 WAV。切换模型后，在复盘页点击「重新识别」即可复用同一份融合音频。识别只在本机执行，结束或取消后释放模型进程。
+- 有道引擎使用发布方的 [GGUF 量化权重](https://huggingface.co/netease-youdao/Confucius4-R2T2-GGUF) 和随模型自动下载的 [llama.cpp CPU 运行时](https://github.com/ggml-org/llama.cpp/releases/tag/b13024)。Windows 上使用有道引擎需要与系统架构对应的 [Microsoft Visual C++ 运行库](https://learn.microsoft.com/zh-cn/cpp/windows/latest-supported-vc-redist)。权重按[网易模型使用许可](https://github.com/netease-youdao/Confucius4-R2T2/blob/master/MODEL_LICENSE)提供。
+- 诊断支持 OpenAI 兼容（Chat Completions）、OpenAI Responses、Anthropic、Gemini 和 Ollama。Base URL 可填标准版本前缀或完整生成端点，例如 `https://api.openai.com/v1`、`https://api.anthropic.com/v1`、`https://generativelanguage.googleapis.com/v1beta` 或 `http://localhost:11434`。使用 Ollama 的 OpenAI 兼容接口时可填写 `/v1`。
+- 使用 Responses API 时，在「设置 → 大语言模型」的「接口协议」中选择「OpenAI Responses」。官方 Base URL 为 `https://api.openai.com/v1`，也可填写完整的 `/v1/responses` 端点。填写 API Key 和支持 Responses 的模型名称后，可先测试连接，再保存配置用于复盘诊断。
+- 诊断请求会发往所选模型的地址，包含当前片段的文稿和滑动窗口内的前序原文。应用为输出预留 Token，对输入采用 UTF-8 字节数加消息开销的保守估算。当上下文预算不足时，从最早的历史段开始移除。
+- Windows 使用 DPAPI 保护 API Key。其他平台使用 AES-GCM，密钥保存于当前账号的应用数据目录。Windows 的应用数据默认在 `%APPDATA%\CITrainer`，也可通过 `CI_TRAINER_DATA_DIR` 指定独立目录。
+
+## 从源码构建
+
+这个仓库固定使用 Wails 2.17.1，需 Go 1.26 或更新版本、Node.js 20.19+ 或 22.12+，以及带 `libmp3lame` 和 `libx264` 的 FFmpeg。在 Windows 上还需 WebView2 和 MinGW 兼容编译器，例如 LLVM MinGW 的 `clang` 或 MSYS2 MinGW 的 `gcc`。SQLite 使用纯 Go 的 `modernc.org/sqlite`。Wails 和 SenseVoice 原生库的构建需要 CGO。
+
+```powershell
+go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.1
+$env:Path = "$(go env GOPATH)\bin;$env:Path"
+.\scripts\build-windows.ps1
+```
+
+脚本把 Wails 可执行文件和原生 DLL 输出到 `build/bin`。普通本地构建可用 `-BundleFFmpeg` 从 `PATH` 复制 FFmpeg 与 FFprobe。要生成发行包，请安装 NSIS 并运行 `./scripts/build-windows.ps1 -ReleaseDirectory build/release`，生成 Windows x64 便携 ZIP 和 NSIS 安装程序。
+
+在 macOS 上安装 Xcode Command Line Tools、Go、Node.js 和 Wails CLI 后，可运行 `bash scripts/build-macos.sh build/release`，生成通用架构的 `.app`、便携 ZIP 和带 Applications 快捷方式的 DMG。首次录音时需要允许麦克风访问。
+
+在 [Actions → Build desktop packages](https://github.com/x0fun1/CI_EXP_plus/actions/workflows/build-release.yml) 手动触发，可下载 Windows 和 macOS 构建产物。推送 `v*` 标签时，两端构建都成功后将自动发布四个文件：
+
+- `CI_EXP_plus-windows-amd64-portable.zip`
+- `CI_EXP_plus-windows-amd64-installer.exe`
+- `CI_EXP_plus-macos-portable.zip`
+- `CI_EXP_plus-macos-installer.dmg`
+
+这四个发行包不含模型权重或 FFmpeg 可执行文件。
+
+前端检查使用 `npm ci` 和 `npm run build`，工作目录为 `frontend`。Go 检查使用 `go test ./...`。Windows 上运行 Go 测试前，需要将 `sherpa-onnx-go-windows` 模块中对应架构的 `lib` 子目录加入 `PATH`。
+
+如需验证真实模型下载与 CPU 识别，将 `CI_TRAINER_ASR_TEST_SAMPLES` 指向 SenseVoice 官方样本的 `test_wavs` 目录，再运行 `go test ./internal/service -run '^TestLiveASRReview$' -timeout 20m -v`。这个可选测试会在临时目录下载约 1.6 GB 的模型，并对同一份融合 WAV 依次运行两款模型。Windows 上若系统预装了不同版本的 ONNX Runtime，可先用 `go test -c` 编译测试程序，将构建产物中的两个原生 DLL 放在该测试程序旁边，再运行测试程序并传入 `-test.run=TestLiveASRReview`、`-test.timeout=20m` 和 `-test.v`。

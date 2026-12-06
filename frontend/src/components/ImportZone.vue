@@ -1,0 +1,31 @@
+<script setup lang="ts">
+import { ArrowUpFromLine, FolderOpen, LoaderCircle } from 'lucide-vue-next'
+
+defineProps<{ busy: boolean }>()
+defineEmits<{ browse: [] }>()
+</script>
+
+<template>
+  <div class="dropzone import-zone flex min-h-[234px] flex-col items-center justify-center gap-4 rounded-2xl border border-dashed px-5 py-8 text-center">
+    <div class="import-icon flex h-12 w-12 items-center justify-center rounded-xl accent">
+      <LoaderCircle v-if="busy" :size="23" class="animate-spin" />
+      <ArrowUpFromLine v-else :size="23" :stroke-width="1.8" />
+    </div>
+    <div>
+      <h2 class="text-lg font-semibold tracking-tight">{{ busy ? '正在导入素材' : '新建交传练习' }}</h2>
+      <p v-if="!busy" class="muted mt-1.5">将音频或视频拖到这里，或从电脑中选择。</p>
+    </div>
+    <button type="button" class="btn-primary" :disabled="busy" @click="$emit('browse')">
+      <FolderOpen :size="16" />选择文件
+    </button>
+    <p class="quiet text-xs">MP3、WAV、M4A、FLAC、MP4、MKV、WebM</p>
+  </div>
+</template>
+
+<style scoped>
+.import-zone {
+  border-color: rgb(var(--accent) / .55);
+  background: radial-gradient(ellipse at center top, rgb(var(--accent) / .09), transparent 74%), rgb(var(--surface));
+}
+.import-icon { background: rgb(var(--accent) / .13); border: 1px solid rgb(var(--accent) / .18); }
+</style>
