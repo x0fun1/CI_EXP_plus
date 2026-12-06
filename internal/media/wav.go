@@ -4,48 +4,119 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
-	"fmt"
+	"io"
+	"os"
 )
 
-// WAVPCM returns the samples of a mono 16 kHz WAV file without copying them.
-// Extra RIFF chunks (such as the LIST metadata written by FFmpeg) are allowed.
+const (
+	PCMRate       = 16000
+	PCMFrameBytes = 2
+	MaxWAVPCMSize = (1 << 32) - 37 // Standard RIFF/WAV stores its size in a uint32.
+)
+
+type WAVLayout struct {
+	DataOffset int64
+	Samples    int64
+}
+
+// OpenWAV inspects only the RIFF headers of a 16 kHz mono 16-bit PCM file.
+func OpenWAV(path string) (*os.File, WAVLayout, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, WAVLayout{}, err
+	}
+	info, err := file.Stat()
+	if err == nil && !info.Mode().IsRegular() {
+		err = errors.New("本地音频不是普通文件")
+	}
+	if err != nil {
+		file.Close()
+		return nil, WAVLayout{}, err
+	}
+	layout, err := readWAVLayout(file, info.Size())
+	if err != nil {
+		file.Close()
+		return nil, WAVLayout{}, err
+	}
+	return file, layout, nil
+}
+
+// WAVPCM returns a view of the normalized mono samples without copying them.
 func WAVPCM(data []byte) ([]byte, error) {
-	if len(data) < 44 || string(data[:4]) != "RIFF" || string(data[8:12]) != "WAVE" ||
-		uint64(binary.LittleEndian.Uint32(data[4:8]))+8 != uint64(len(data)) {
-		return nil, errors.New("WAV 文件头无效或文件不完整")
+	layout, err := readWAVLayout(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		return nil, err
 	}
-	var samples []byte
-	validFormat := false
-	for offset := 12; offset < len(data); {
-		if len(data)-offset < 8 {
-			return nil, errors.New("WAV 数据块无效")
+	return data[layout.DataOffset : layout.DataOffset+layout.Samples*PCMFrameBytes], nil
+}
+
+func readWAVLayout(input io.ReaderAt, size int64) (WAVLayout, error) {
+	var header [16]byte
+	if size < 44 {
+		return WAVLayout{}, errors.New("WAV 文件头无效或文件不完整")
+	}
+	if _, err := input.ReadAt(header[:12], 0); err != nil {
+		return WAVLayout{}, err
+	}
+	if string(header[:4]) != "RIFF" || string(header[8:12]) != "WAVE" || int64(binary.LittleEndian.Uint32(header[4:8]))+8 != size {
+		return WAVLayout{}, errors.New("WAV 文件头无效或文件不完整")
+	}
+	var layout WAVLayout
+	var formatOK bool
+	for offset := int64(12); offset < size; {
+		if size-offset < 8 {
+			return WAVLayout{}, errors.New("WAV 数据块不完整")
 		}
-		name := data[offset : offset+4]
-		size := uint64(binary.LittleEndian.Uint32(data[offset+4 : offset+8]))
+		if _, err := input.ReadAt(header[:8], offset); err != nil {
+			return WAVLayout{}, err
+		}
+		length := int64(binary.LittleEndian.Uint32(header[4:8]))
 		offset += 8
-		if size+size%2 > uint64(len(data)-offset) {
-			return nil, errors.New("WAV 数据块不完整")
+		padded := length + length%2
+		if padded > size-offset {
+			return WAVLayout{}, errors.New("WAV 数据块不完整")
 		}
-		chunk := data[offset : offset+int(size)]
-		switch {
-		case bytes.Equal(name, []byte("fmt ")):
-			if len(chunk) < 16 || binary.LittleEndian.Uint16(chunk[0:2]) != 1 ||
-				binary.LittleEndian.Uint16(chunk[2:4]) != 1 || binary.LittleEndian.Uint32(chunk[4:8]) != 16000 ||
-				binary.LittleEndian.Uint32(chunk[8:12]) != 32000 || binary.LittleEndian.Uint16(chunk[12:14]) != 2 ||
-				binary.LittleEndian.Uint16(chunk[14:16]) != 16 {
-				return nil, errors.New("录音必须为 16 kHz、单声道、16 位 PCM WAV")
+		switch string(header[:4]) {
+		case "fmt ":
+			if length < int64(len(header)) {
+				return WAVLayout{}, errors.New("WAV 采样格式无效")
 			}
-			validFormat = true
-		case bytes.Equal(name, []byte("data")):
-			if samples != nil {
-				return nil, errors.New("WAV 文件含有多个音频数据块")
+			if _, err := input.ReadAt(header[:], offset); err != nil {
+				return WAVLayout{}, err
 			}
-			samples = chunk
+			if binary.LittleEndian.Uint16(header[:2]) != 1 || binary.LittleEndian.Uint16(header[2:4]) != 1 ||
+				binary.LittleEndian.Uint32(header[4:8]) != PCMRate || binary.LittleEndian.Uint32(header[8:12]) != PCMRate*PCMFrameBytes ||
+				binary.LittleEndian.Uint16(header[12:14]) != PCMFrameBytes || binary.LittleEndian.Uint16(header[14:16]) != 16 {
+				return WAVLayout{}, errors.New("音频必须为 16 kHz、单声道、16 位 PCM WAV")
+			}
+			formatOK = true
+		case "data":
+			if layout.DataOffset != 0 || length == 0 || length%PCMFrameBytes != 0 {
+				return WAVLayout{}, errors.New("WAV 没有有效的单个 PCM 数据块")
+			}
+			layout.DataOffset, layout.Samples = offset, length/PCMFrameBytes
 		}
-		offset += int(size + size%2)
+		offset += padded
 	}
-	if !validFormat || len(samples) == 0 || len(samples)%2 != 0 {
-		return nil, fmt.Errorf("WAV 文件没有完整的 PCM 音频样本")
+	if !formatOK || layout.Samples == 0 {
+		return WAVLayout{}, errors.New("WAV 文件没有完整的 PCM 音频样本")
 	}
-	return samples, nil
+	return layout, nil
+}
+
+func WAVHeader(dataBytes uint32) [44]byte {
+	var header [44]byte
+	copy(header[:4], "RIFF")
+	binary.LittleEndian.PutUint32(header[4:8], 36+dataBytes)
+	copy(header[8:16], "WAVEfmt ")
+	binary.LittleEndian.PutUint32(header[16:20], 16)
+	binary.LittleEndian.PutUint16(header[20:22], 1)
+	binary.LittleEndian.PutUint16(header[22:24], 1)
+	binary.LittleEndian.PutUint32(header[24:28], PCMRate)
+	binary.LittleEndian.PutUint32(header[28:32], PCMRate*PCMFrameBytes)
+	binary.LittleEndian.PutUint16(header[32:34], PCMFrameBytes)
+	binary.LittleEndian.PutUint16(header[34:36], 16)
+	copy(header[36:40], "data")
+	binary.LittleEndian.PutUint32(header[40:44], dataBytes)
+	return header
 }

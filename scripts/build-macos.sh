@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+. "$(dirname "$0")/macos-arch.sh"
 cd "$(dirname "$0")/.."
 
 if [[ $(uname -s) != Darwin ]]; then
@@ -11,8 +12,7 @@ release_dir=${1:-build/release}
 mkdir -p "$release_dir"
 release_dir=$(cd "$release_dir" && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/ci-trainer-macos.XXXXXXXX")
-placeholder=''
-trap 'if [[ -n "$placeholder" ]]; then rm -f "$placeholder"; fi; rm -rf "$work"' EXIT
+trap 'rm -rf "$work"' EXIT
 
 native_module=github.com/k2-fsa/sherpa-onnx-go-macos
 go mod download "$native_module"
@@ -22,18 +22,14 @@ arm_lib="$module_root/lib/aarch64-apple-darwin"
 intel_lib="$module_root/lib/x86_64-apple-darwin"
 dylibs=(libsherpa-onnx-c-api.dylib libonnxruntime.dylib)
 for library in "${dylibs[@]}"; do
-  xcrun lipo "$arm_lib/$library" -verify_arch arm64
-  xcrun lipo "$intel_lib/$library" -verify_arch x86_64
+  verify_macos_arch "$arm_lib/$library" arm64
+  verify_macos_arch "$intel_lib/$library" x86_64
 done
 
-# Wails builds the binding generator before Vite fills the embedded directory.
-if [[ ! -f frontend/dist/index.html ]]; then
-  mkdir -p frontend/dist
-  placeholder=$(mktemp frontend/dist/.wails-build-XXXXXXXX)
-fi
-CI_TRAINER_DATA_DIR="$work/bindings-data" CGO_ENABLED=1 MACOSX_DEPLOYMENT_TARGET=12.0 \
+# Runtime Wails binding still happens from options.App.Bind.
+CGO_ENABLED=1 MACOSX_DEPLOYMENT_TARGET=12.0 \
   CGO_LDFLAGS="${CGO_LDFLAGS:+$CGO_LDFLAGS }-Wl,-headerpad_max_install_names" \
-  wails build -platform darwin/universal -nosyncgomod -m
+  wails build -platform darwin/universal -nosyncgomod -skipbindings -m
 
 # Start with only the generated bundle files needed at runtime. A previous local
 # build may have unrelated files in the Wails output directory.
@@ -82,7 +78,7 @@ for arch in arm64 x86_64; do
 done
 xcrun lipo -create "$work/app-arm64" "$work/app-x86_64" -output "$executable"
 chmod 755 "$executable"
-xcrun lipo "$executable" -verify_arch arm64 x86_64
+verify_macos_arch "$executable" arm64 x86_64
 
 signing_identity=${MACOS_CODESIGN_IDENTITY:--}
 sign_flags=(--timestamp=none)
@@ -92,7 +88,7 @@ fi
 for library in "${dylibs[@]}"; do
   target="$frameworks/$library"
   xcrun lipo -create "$arm_lib/$library" "$intel_lib/$library" -output "$target"
-  xcrun lipo "$target" -verify_arch arm64 x86_64
+  verify_macos_arch "$target" arm64 x86_64
   codesign --force --sign "$signing_identity" "${sign_flags[@]}" "$target"
 done
 codesign --force --sign "$signing_identity" "${sign_flags[@]}" \

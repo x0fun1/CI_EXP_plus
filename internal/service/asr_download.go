@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"archive/zip"
 	"bytes"
+	"ci-trainer/internal/fileio"
 	"compress/bzip2"
 	"compress/gzip"
 	"context"
@@ -61,23 +62,6 @@ func (m *asrDownloadMeter) measurePercent() {
 	if m.progress.TotalBytes > 0 {
 		m.progress.Percent = min(100, float64(m.progress.DownloadedBytes)*100/float64(m.progress.TotalBytes))
 	}
-}
-
-type asrContextReader struct {
-	ctx   context.Context
-	r     io.Reader
-	count func(int)
-}
-
-func (r asrContextReader) Read(p []byte) (int, error) {
-	if err := r.ctx.Err(); err != nil {
-		return 0, err
-	}
-	n, err := r.r.Read(p)
-	if r.count != nil && n != 0 {
-		r.count(n)
-	}
-	return n, err
 }
 
 func (m *ASRModelManager) downloadPackage(ctx context.Context, pkg asrPackage, mirror bool, files *os.Root, update func(model.ASRDownloadProgress)) error {
@@ -144,7 +128,7 @@ func (m *ASRModelManager) downloadASRArtifact(ctx context.Context, file asrDownl
 		limit = file.Size
 	}
 	digest := sha256.New()
-	reader := asrContextReader{ctx: ctx, r: io.LimitReader(response.Body, limit+1), count: meter.count}
+	reader := fileio.Reader{Context: ctx, Source: io.LimitReader(response.Body, limit+1), OnRead: meter.count}
 	count, err := io.Copy(io.MultiWriter(f, digest), reader)
 	if err == nil {
 		switch {
@@ -198,11 +182,11 @@ func installASRArtifact(ctx context.Context, files *os.Root, temporary string, f
 	}
 	switch file.Archive {
 	case "tar.bz2":
-		in := bzip2.NewReader(asrContextReader{ctx: ctx, r: archive})
+		in := bzip2.NewReader(fileio.Reader{Context: ctx, Source: archive})
 		err = extractASRTar(ctx, files, in, file)
 	case "tar.gz":
 		var in *gzip.Reader
-		in, err = gzip.NewReader(asrContextReader{ctx: ctx, r: archive})
+		in, err = gzip.NewReader(fileio.Reader{Context: ctx, Source: archive})
 		if err == nil {
 			err = errors.Join(extractASRTar(ctx, files, in, file), in.Close())
 		}
@@ -312,7 +296,7 @@ func extractASRTar(ctx context.Context, files *os.Root, archive io.Reader, file 
 			aliases[name] = filepath.Join(filepath.Dir(name), target)
 			continue
 		}
-		if header.Typeflag != tar.TypeReg && header.Typeflag != tar.TypeRegA {
+		if header.Typeflag != tar.TypeReg {
 			return fmt.Errorf("模型压缩包中的 %q 不是普通文件", header.Name)
 		}
 		if err := copyASRFile(ctx, files, name, reader, header.Size, header.FileInfo().Mode()); err != nil {
@@ -403,7 +387,7 @@ func copyASRFile(ctx context.Context, root *os.Root, name string, input io.Reade
 	if err != nil {
 		return err
 	}
-	reader := asrContextReader{ctx: ctx, r: io.LimitReader(input, size+1)}
+	reader := fileio.Reader{Context: ctx, Source: io.LimitReader(input, size+1)}
 	n, err := io.Copy(output, reader)
 	if err == nil && n != size {
 		err = fmt.Errorf("模型文件 %s 解压大小与清单不符", name)

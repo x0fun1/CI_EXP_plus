@@ -1,6 +1,7 @@
 package service
 
 import (
+	"ci-trainer/internal/fileio"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/google/uuid"
@@ -35,6 +37,8 @@ type verifiedTreeCopy struct {
 	created, parents    []storageEntry
 	entries             []verifiedStorageEntry
 	bytes               int64
+	moveID              string
+	resume              bool
 }
 
 func isDirectory(path string) bool {
@@ -142,6 +146,24 @@ func storageDirectoryBytes(ctx context.Context, dir string) (int64, error) {
 	}
 	defer root.Close()
 	var total int64
+	if runtime.GOOS == "windows" {
+		// Windows ReadDir already returns each entry's size. Its directory
+		// handles are confined by root.FS(), and WalkDir does not follow links.
+		err := fs.WalkDir(root.FS(), ".", func(_ string, entry fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if err := ctx.Err(); err != nil || !entry.Type().IsRegular() {
+				return err
+			}
+			info, err := entry.Info()
+			if err != nil {
+				return err
+			}
+			return addStorageSize(&total, info.Size())
+		})
+		return total, err
+	}
 	err = walkStorageTree(ctx, root, func(entry storageEntry) error {
 		if entry.info.Mode().IsRegular() {
 			return addStorageSize(&total, entry.info.Size())
@@ -198,7 +220,11 @@ func storageDirectoryID(root *os.Root, name string) (fs.FileInfo, error) {
 
 // copyVerifiedTree does not delete any source entry. A failed copy rolls back
 // only newly created entries. A successful copy must be closed by the caller.
-func copyVerifiedTree(ctx context.Context, source, destination string) (_ *verifiedTreeCopy, err error) {
+func copyVerifiedTree(ctx context.Context, source, destination string) (*verifiedTreeCopy, error) {
+	return copyVerifiedTreeForMove(ctx, source, destination, "", false)
+}
+
+func copyVerifiedTreeForMove(ctx context.Context, source, destination, moveID string, resume bool) (_ *verifiedTreeCopy, err error) {
 	source, err = canonicalStorageDirectory(source)
 	if err != nil {
 		return nil, err
@@ -210,7 +236,7 @@ func copyVerifiedTree(ctx context.Context, source, destination string) (_ *verif
 	if storageDirectoriesOverlap(source, destination) {
 		return nil, errors.New("新旧素材库目录不能相同或互相包含")
 	}
-	c := &verifiedTreeCopy{source: source, destination: destination}
+	c := &verifiedTreeCopy{source: source, destination: destination, moveID: moveID, resume: resume}
 	defer func() {
 		if err != nil {
 			err = migrationRollbackError(err, c.rollback())
@@ -259,8 +285,12 @@ func copyVerifiedTree(ctx context.Context, source, destination string) (_ *verif
 			return nil, fmt.Errorf("复制 %q: %w", entry.source.name, err)
 		}
 	}
-	if err := c.validate(ctx); err != nil {
-		return nil, err
+	// A journaled move revalidates under the library write gate immediately
+	// before switching roots. Standalone copies still validate before return.
+	if moveID == "" {
+		if err := c.validate(ctx); err != nil {
+			return nil, err
+		}
 	}
 	return c, nil
 }
@@ -350,18 +380,6 @@ func sameStorageEntry(expected, found fs.FileInfo) bool {
 		(expected.IsDir() || (expected.Size() == found.Size() && expected.ModTime().Equal(found.ModTime())))
 }
 
-type storageReader struct {
-	ctx context.Context
-	io.Reader
-}
-
-func (r storageReader) Read(dst []byte) (int, error) {
-	if err := r.ctx.Err(); err != nil {
-		return 0, err
-	}
-	return r.Reader.Read(dst)
-}
-
 func openStorageRegular(root *os.Root, name string, expected fs.FileInfo) (*os.File, fs.FileInfo, error) {
 	info, err := root.Lstat(name)
 	if err != nil {
@@ -387,26 +405,40 @@ func openStorageRegular(root *os.Root, name string, expected fs.FileInfo) (*os.F
 
 func (c *verifiedTreeCopy) copyFile(ctx context.Context, entry *verifiedStorageEntry, buffer []byte) error {
 	name := entry.source.name
+	workingName := name
+	if c.moveID != "" {
+		workingName = filepath.Join(filepath.Dir(name), ".ci-library-copy-"+c.moveID+".part")
+		if c.resume {
+			if err := c.discardMovePart(workingName); err != nil {
+				return err
+			}
+			if _, err := c.dst.Lstat(name); err == nil {
+				return c.reuseVerifiedFile(ctx, entry, buffer)
+			} else if !errors.Is(err, fs.ErrNotExist) {
+				return err
+			}
+		}
+	}
 	in, sourceID, err := openStorageRegular(c.src, name, entry.source.info)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
 	entry.source.info = sourceID
-	out, err := c.dst.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	out, err := c.dst.OpenFile(workingName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if errors.Is(err, fs.ErrExist) {
-		return errors.New("目标位置已有同名文件或目录，原文件未覆盖")
+		return storageCopyCollision()
 	}
 	if err != nil {
 		return err
 	}
 	outputID, err := out.Stat()
-	c.created = append(c.created, storageEntry{name, outputID})
+	c.created = append(c.created, storageEntry{workingName, outputID})
 	if err != nil {
 		return errors.Join(err, out.Close())
 	}
 	h := sha256.New()
-	n, err := io.CopyBuffer(io.MultiWriter(out, h), storageReader{ctx, in}, buffer)
+	n, err := io.CopyBuffer(io.MultiWriter(out, h), fileio.Reader{Context: ctx, Source: in}, buffer)
 	if err == nil && n != sourceID.Size() {
 		err = errors.New("复制期间源文件大小发生变化")
 	}
@@ -417,14 +449,55 @@ func (c *verifiedTreeCopy) copyFile(ctx context.Context, entry *verifiedStorageE
 		return err
 	}
 	copy(entry.digest[:], h.Sum(nil))
-	digest, output, err := hashStorageFile(ctx, c.dst, name, nil, buffer)
+	digest, output, err := hashStorageFile(ctx, c.dst, workingName, nil, buffer)
 	if err != nil {
 		return err
 	}
 	if !os.SameFile(outputID, output) || output.Size() != n || digest != entry.digest {
 		return errors.New("目标文件完整性校验失败")
 	}
+	if workingName != name {
+		if err := moveStorageFileNoReplace(c.dst, workingName, name); err != nil {
+			if _, statErr := c.dst.Lstat(name); statErr == nil {
+				return storageCopyCollision()
+			}
+			return err
+		}
+		c.created[len(c.created)-1] = storageEntry{name, outputID}
+	}
 	entry.target = output
+	return nil
+}
+
+func storageCopyCollision() error {
+	return errors.New("目标位置已有同名文件或目录，原文件未覆盖")
+}
+
+func (c *verifiedTreeCopy) discardMovePart(name string) error {
+	info, err := c.dst.Lstat(name)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("上次迁移的暂存路径 %q 不是普通文件", name)
+	}
+	return c.dst.Remove(name)
+}
+
+func (c *verifiedTreeCopy) reuseVerifiedFile(ctx context.Context, entry *verifiedStorageEntry, buffer []byte) error {
+	name := entry.source.name
+	sourceHash, sourceInfo, err := hashStorageFile(ctx, c.src, name, entry.source.info, buffer)
+	if err != nil {
+		return err
+	}
+	targetHash, targetInfo, err := hashStorageFile(ctx, c.dst, name, nil, buffer)
+	if err != nil || sourceHash != targetHash || sourceInfo.Size() != targetInfo.Size() {
+		return errors.Join(storageCopyCollision(), err)
+	}
+	entry.source.info, entry.target, entry.digest = sourceInfo, targetInfo, sourceHash
 	return nil
 }
 
@@ -435,7 +508,7 @@ func hashStorageFile(ctx context.Context, root *os.Root, name string, expected f
 	}
 	defer func() { err = errors.Join(err, f.Close()) }()
 	h := sha256.New()
-	n, err := io.CopyBuffer(h, storageReader{ctx, f}, buffer)
+	n, err := io.CopyBuffer(h, fileio.Reader{Context: ctx, Source: f}, buffer)
 	if err != nil {
 		return digest, nil, err
 	}

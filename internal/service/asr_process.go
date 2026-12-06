@@ -85,7 +85,7 @@ func openNative(parent, deadline context.Context, model asrModel) (*nativeASR, e
 		stdout.Close()
 		return nil, err
 	}
-	stop := context.AfterFunc(deadline, proc.kill)
+	stop := proc.killOnCancel(deadline)
 	var ready asr.Response
 	err = proc.decoder.Decode(&ready)
 	stop()
@@ -102,26 +102,41 @@ func openNative(parent, deadline context.Context, model asrModel) (*nativeASR, e
 	return proc, nil
 }
 
-func (p *nativeASR) recognize(ctx context.Context, files ...string) ([]string, error) {
-	stop := context.AfterFunc(ctx, p.kill)
+func (p *nativeASR) recognize(ctx context.Context, span asr.Request) (string, error) {
+	stop := p.killOnCancel(ctx)
 	defer stop()
-	if err := p.encoder.Encode(asr.Request{Files: files}); err != nil {
-		return nil, p.failure("无法提交音频至 SenseVoice-Small", err)
+	if err := p.encoder.Encode(span); err != nil {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		return "", p.failure("无法提交音频至 SenseVoice-Small", err)
 	}
 	var response asr.Response
 	if err := p.decoder.Decode(&response); err != nil {
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return "", ctx.Err()
 		}
-		return nil, p.failure("SenseVoice-Small 进程中止", err)
+		return "", p.failure("SenseVoice-Small 进程中止", err)
 	}
 	if response.Error != "" {
-		return nil, errors.New(response.Error)
+		return "", errors.New(response.Error)
 	}
-	if len(response.Texts) != len(files) {
-		return nil, errors.New("SenseVoice-Small 返回了不完整的识别结果")
+	return response.Text, ctx.Err()
+}
+
+func (p *nativeASR) killOnCancel(ctx context.Context) func() {
+	done := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		p.kill()
+		close(done)
+	})
+	return func() {
+		// A scheduled cancellation must finish before the request's caller can
+		// return the process to the resident cache.
+		if !stop() {
+			<-done
+		}
 	}
-	return response.Texts, ctx.Err()
 }
 
 func (p *nativeASR) failure(message string, cause error) error {

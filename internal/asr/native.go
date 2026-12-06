@@ -1,26 +1,29 @@
 package asr
 
 import (
-	"ci-trainer/internal/media"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
-	sherpa "github.com/k2-fsa/sherpa-onnx-go/sherpa_onnx"
 	"io"
-	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
+
+	"ci-trainer/internal/media"
+	sherpa "github.com/k2-fsa/sherpa-onnx-go/sherpa_onnx"
 )
 
 const WorkerFlag = "--sensevoice-worker"
 
 type Request struct {
-	Files []string `json:"files"`
+	Path        string `json:"path"`
+	StartSample int64  `json:"startSample"`
+	Samples     int64  `json:"samples"`
 }
 
 type Response struct {
-	Texts []string `json:"texts,omitempty"`
-	Error string   `json:"error,omitempty"`
+	Text  string `json:"text,omitempty"`
+	Error string `json:"error,omitempty"`
 }
 
 // RunNative runs the CPU recognizer in a child process so an invalid native
@@ -34,7 +37,7 @@ func RunNative(args []string, input io.Reader, output io.Writer) error {
 		return errors.New("SenseVoice 线程数无效")
 	}
 	config := sherpa.OfflineRecognizerConfig{
-		FeatConfig:     sherpa.FeatureConfig{SampleRate: 16000, FeatureDim: 80},
+		FeatConfig:     sherpa.FeatureConfig{SampleRate: media.PCMRate, FeatureDim: 80},
 		DecodingMethod: "greedy_search",
 		ModelConfig: sherpa.OfflineModelConfig{
 			SenseVoice: sherpa.OfflineSenseVoiceModelConfig{Model: args[0], Language: "auto", UseInverseTextNormalization: 1},
@@ -51,6 +54,7 @@ func RunNative(args []string, input io.Reader, output io.Writer) error {
 		return err
 	}
 	decoder := json.NewDecoder(input)
+	var scratch transcriptScratch
 	for {
 		var req Request
 		if err := decoder.Decode(&req); err != nil {
@@ -59,14 +63,10 @@ func RunNative(args []string, input io.Reader, output io.Writer) error {
 			}
 			return err
 		}
-		resp := Response{}
-		for _, file := range req.Files {
-			text, err := transcript(recognizer, file)
-			if err != nil {
-				resp.Error = err.Error()
-				break
-			}
-			resp.Texts = append(resp.Texts, text)
+		text, err := scratch.transcript(recognizer, req)
+		resp := Response{Text: text}
+		if err != nil {
+			resp.Error = err.Error()
 		}
 		if err := encoder.Encode(resp); err != nil {
 			return err
@@ -74,34 +74,60 @@ func RunNative(args []string, input io.Reader, output io.Writer) error {
 	}
 }
 
-func transcript(recognizer *sherpa.OfflineRecognizer, file string) (string, error) {
-	wav, err := os.ReadFile(file)
+type transcriptScratch struct {
+	pcm     []byte
+	samples []float32
+}
+
+func (s *transcriptScratch) transcript(recognizer *sherpa.OfflineRecognizer, req Request) (string, error) {
+	if !filepath.IsAbs(req.Path) || req.StartSample < 0 || req.Samples <= 0 {
+		return "", errors.New("SenseVoice 原译音频范围无效")
+	}
+	file, layout, err := media.OpenWAV(req.Path)
 	if err != nil {
 		return "", err
 	}
-	pcm, err := media.WAVPCM(wav)
-	if err != nil {
-		return "", err
+	defer file.Close()
+	if req.Samples > layout.Samples-req.StartSample {
+		return "", errors.New("SenseVoice 原译音频范围超出 WAV 文件")
 	}
 	// Bound feature and attention memory on long recordings. The app's logical
-	// segment timestamps stay intact even when inference uses smaller windows.
-	const chunkBytes = 30 * 16000 * 2
+	// segment stays intact even when inference uses smaller windows.
+	const chunkSamples = 30 * media.PCMRate
 	var parts []string
-	for offset := 0; offset < len(pcm); offset += chunkBytes {
-		chunk := pcm[offset:min(offset+chunkBytes, len(pcm))]
-		// SenseVoice's LFR feature stack needs more than a few PCM frames.
-		samples := make([]float32, max(3200, len(chunk)/2))
-		for i := 0; i < len(chunk); i += 2 {
-			samples[i/2] = float32(int16(binary.LittleEndian.Uint16(chunk[i:i+2]))) / 32768
+	for offset := int64(0); offset < req.Samples; offset += chunkSamples {
+		length := int(min(chunkSamples, req.Samples-offset))
+		s.pcm = resize(s.pcm, length*media.PCMFrameBytes)
+		if _, err := file.ReadAt(s.pcm, layout.DataOffset+(req.StartSample+offset)*media.PCMFrameBytes); err != nil {
+			return "", err
 		}
+		// SenseVoice's LFR feature stack needs more than a few PCM frames.
+		s.samples = resize(s.samples, max(3200, length))
+		for i := range length {
+			s.samples[i] = float32(int16(binary.LittleEndian.Uint16(s.pcm[i*media.PCMFrameBytes:]))) / 32768
+		}
+		clear(s.samples[length:])
 		stream := sherpa.NewOfflineStream(recognizer)
-		stream.AcceptWaveform(16000, samples)
+		if stream == nil {
+			return "", errors.New("SenseVoice 无法创建识别流")
+		}
+		stream.AcceptWaveform(media.PCMRate, s.samples)
 		recognizer.Decode(stream)
 		result := stream.GetResult()
 		sherpa.DeleteOfflineStream(stream)
+		if result == nil {
+			return "", errors.New("SenseVoice 未返回识别结果")
+		}
 		if text := strings.TrimSpace(result.Text); text != "" {
 			parts = append(parts, text)
 		}
 	}
 	return strings.Join(parts, " "), nil
+}
+
+func resize[T any](buf []T, size int) []T {
+	if cap(buf) < size {
+		return make([]T, size)
+	}
+	return buf[:size]
 }

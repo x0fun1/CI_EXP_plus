@@ -12,15 +12,29 @@ import (
 // These benchmarks use isolated on-disk workspaces. Timings include the public
 // service operation, but exclude fixture creation and workspace shutdown.
 func BenchmarkAuditGetStorageInfo(b *testing.B) {
+	benchmarkAuditGetStorageInfo(b, false)
+}
+
+// The unchanged baseline above measures repeated reads and includes its first
+// cold call. This variant measures the metadata walk on every operation.
+func BenchmarkAuditGetStorageInfoCold(b *testing.B) {
+	benchmarkAuditGetStorageInfo(b, true)
+}
+
+func benchmarkAuditGetStorageInfo(b *testing.B, cold bool) {
 	const fileSize = 256
 	for _, files := range []int{0, 1000, 10000} {
 		b.Run(fmt.Sprintf("files_%d", files), func(b *testing.B) {
 			data := b.TempDir()
 			auditStorageFiles(b, filepath.Join(data, materialDirectory), files, fileSize, 0)
-			service := NewStorageService(auditStorageWorkspace(b, data))
+			w := auditStorageWorkspace(b, data)
+			service := NewStorageService(w)
 			wantBytes := int64(files * fileSize)
 			b.ReportAllocs()
 			for b.Loop() {
+				if cold {
+					w.libraryUsage.invalidate() // Only this benchmark goroutine uses the workspace.
+				}
 				info, err := service.GetStorageInfo()
 				if err != nil || info.LibraryBytes != wantBytes {
 					b.Fatalf("GetStorageInfo: bytes=%d, want %d, err=%v", info.LibraryBytes, wantBytes, err)

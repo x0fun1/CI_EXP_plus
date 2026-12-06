@@ -4,16 +4,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"ci-trainer/internal/db"
 	"ci-trainer/internal/model"
 )
 
-const reviewMergePercent = 20
+const (
+	reviewMergePercent     = 20
+	reviewProgressInterval = 100 * time.Millisecond
+)
 
 type reviewJob struct {
 	sessionID string
@@ -28,6 +30,9 @@ type ReviewService struct {
 	mu           sync.Mutex
 	job          *reviewJob
 	progress     map[string]model.ReviewProgress
+	lastEmit     time.Time
+	residentMu   sync.Mutex
+	resident     *residentASR
 }
 
 func NewReviewService(w *Workspace) *ReviewService {
@@ -80,6 +85,7 @@ func (s *ReviewService) ProcessSessionForReview(sessionID string) error {
 	s.mu.Lock()
 	s.job = job
 	s.progress[sessionID] = state
+	s.lastEmit = time.Now()
 	s.mu.Unlock()
 	go s.process(ctx, job, session, segments, state)
 	return nil
@@ -142,7 +148,12 @@ func (s *ReviewService) cancelSession(sessionID string) {
 	s.mu.Unlock()
 }
 
-func (s *ReviewService) close() { _ = s.CancelReviewProcessing() }
+func (s *ReviewService) close() {
+	_ = s.CancelReviewProcessing()
+	s.residentMu.Lock()
+	defer s.residentMu.Unlock()
+	s.closeResidentLocked()
+}
 
 func (s *ReviewService) cancelJob(sessionID string) {
 	s.mu.Lock()
@@ -159,10 +170,21 @@ func (s *ReviewService) cancelJob(sessionID string) {
 }
 
 func (s *ReviewService) publish(state model.ReviewProgress) {
+	if s.recordProgress(state, time.Now()) {
+		s.w.emit("review:progress", state)
+	}
+}
+
+func (s *ReviewService) recordProgress(state model.ReviewProgress, now time.Time) bool {
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	previous, known := s.progress[state.SessionID]
 	s.progress[state.SessionID] = state
-	s.mu.Unlock()
-	s.w.emit("review:progress", state)
+	send := !known || previous.Stage != state.Stage || now.Sub(s.lastEmit) >= reviewProgressInterval
+	if send {
+		s.lastEmit = now
+	}
+	return send
 }
 
 func (s *ReviewService) process(ctx context.Context, job *reviewJob, session model.Session, segments []model.Segment, state model.ReviewProgress) {
@@ -206,23 +228,18 @@ func (s *ReviewService) run(ctx context.Context, session model.Session, segments
 	if err != nil {
 		return err
 	}
-	defer release()
 	state.ModelID, state.ModelName = info.ID, info.Name
 	state.Stage = "transcribing"
 	s.publish(*state)
-	engine, err := s.newEngine(ctx, info.ID)
+	resident, err := s.borrowEngine(ctx, info, release)
 	if err != nil {
 		return err
 	}
+	keep := false
 	defer func() {
-		if err := engine.Close(); err != nil && s.w.ctx.Err() == nil {
-			s.w.report(fmt.Errorf("释放语音识别模型: %w", err))
-		}
+		s.returnEngine(resident, keep && ctx.Err() == nil)
 	}()
-	if err := engine.Load(info.ModelDir); err != nil {
-		return fmt.Errorf("加载 %s: %w", info.Name, err)
-	}
-	if err := s.transcribe(ctx, session.ID, wave, engine, segments, state); err != nil {
+	if err := s.transcribe(ctx, wave, resident.engine, segments, state); err != nil {
 		return err
 	}
 	result, err := s.w.db.ExecContext(ctx, `UPDATE sessions SET review_model_id=?,review_model_name=? WHERE id=? AND status='completed'`, info.ID, info.Name, session.ID)
@@ -231,24 +248,20 @@ func (s *ReviewService) run(ctx context.Context, session model.Session, segments
 	}
 	state.Stage = "completed"
 	state.Percent = 100
+	keep = true
 	return nil
 }
 
-func (s *ReviewService) transcribe(ctx context.Context, sessionID string, wave *reviewWave, engine ASREngine, segments []model.Segment, state *model.ReviewProgress) error {
-	workDir, err := os.MkdirTemp(s.w.sessionDir(sessionID), ".transcribe-*")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(workDir)
-	cutPath := filepath.Join(workDir, "clip.wav")
+func (s *ReviewService) transcribe(ctx context.Context, wave *reviewWave, engine ASREngine, segments []model.Segment, state *model.ReviewProgress) error {
 	recognize := func(start, end int64) (string, error) {
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
-		if err := wave.cut(ctx, cutPath, start, end); err != nil {
+		clip, err := wave.clip(start, end)
+		if err != nil {
 			return "", err
 		}
-		text, err := engine.TranscribeWAV(cutPath)
+		text, err := engine.Transcribe(ctx, clip)
 		return strings.TrimSpace(text), err
 	}
 	var start int64

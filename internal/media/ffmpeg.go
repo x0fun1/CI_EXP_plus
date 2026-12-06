@@ -128,13 +128,6 @@ func seconds(ms int64) string {
 	return strconv.FormatFloat(float64(ms)/1000, 'f', 3, 64)
 }
 
-func ExtractWAV(ctx context.Context, input, output string, start, end int64) error {
-	_, err := Run(ctx, "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
-		"-ss", seconds(start), "-i", input, "-t", seconds(end-start),
-		"-map", "0:a:0", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", "-f", "wav", output)
-	return err
-}
-
 // Peaks streams downsampled PCM into fixed-size buckets so large inputs never have
 // to be decoded into memory by the desktop webview or the Go process.
 func Peaks(ctx context.Context, input string, durationMs int64, buckets int) ([]float32, error) {

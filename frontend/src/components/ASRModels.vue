@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref } from 'vue'
 import { AudioLines, Check, Download, LoaderCircle, Trash2, TriangleAlert, X } from 'lucide-vue-next'
-import { errorText, services, type ASRDownloadProgress, type ASRDownloadSource, type ASRModelInfo, type ASRModelStatus } from '../api'
+import { errorText, formatBytes, services, type ASRDownloadProgress, type ASRDownloadSource, type ASRModelInfo, type ASRModelStatus } from '../api'
 
 const models = ref<ASRModelInfo[]>([])
 const mirror = ref<ASRDownloadSource>('default')
@@ -20,14 +20,6 @@ let revision = 0
 
 const statusLabel: Record<ASRModelStatus, string> = {
   not_installed: '未安装', downloading: '下载中', extracting: '解压校验中', ready: '已下载', error: '安装失败',
-}
-const units = ['B', 'KB', 'MB', 'GB', 'TB']
-const number = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 1 })
-
-function size(bytes: number) {
-  if (bytes < 1024) return `${Math.max(0, bytes)} B`
-  const index = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(1024)))
-  return `${number.format(bytes / 1024 ** index)} ${units[index]}`
 }
 
 function percent(model: ASRModelInfo) {
@@ -173,7 +165,7 @@ onBeforeUnmount(() => {
             <div class="h-full rounded-full bg-indigo-500 transition-[width] duration-200 motion-reduce:transition-none" :style="{ width: `${percent(model)}%` }"></div>
           </div>
           <p v-if="model.status !== 'extracting' && model.progress" class="quiet number text-xs">
-            {{ size(model.progress.downloadedBytes) }}<template v-if="model.progress.totalBytes"> / {{ size(model.progress.totalBytes) }}</template><template v-if="model.progress.bytesPerSecond > 0"> · {{ size(model.progress.bytesPerSecond) }}/s</template>
+            {{ formatBytes(model.progress.downloadedBytes) }}<template v-if="model.progress.totalBytes"> / {{ formatBytes(model.progress.totalBytes) }}</template><template v-if="model.progress.bytesPerSecond > 0"> · {{ formatBytes(model.progress.bytesPerSecond) }}/s</template>
           </p>
           <button type="button" class="btn" :disabled="!installing(model) || canceling.has(model.id)" @click="cancelDownload(model)"><X :size="15" />{{ canceling.has(model.id) ? '正在取消…' : '取消下载' }}</button>
         </div>

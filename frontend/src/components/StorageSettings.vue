@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { nextTick, onMounted, ref } from 'vue'
 import { CheckCircle2, FolderOpen, LoaderCircle, RotateCcw, TriangleAlert } from 'lucide-vue-next'
-import { errorText, services, type StorageInfo } from '../api'
+import { errorText, formatBytes, services, type StorageInfo } from '../api'
 
 type Migration = { path: string; reset: boolean }
 const info = ref<StorageInfo>()
@@ -14,14 +14,6 @@ const dialog = ref<HTMLDialogElement>()
 const dialogTitle = ref<HTMLHeadingElement>()
 const changeButton = ref<HTMLButtonElement>()
 const resetButton = ref<HTMLButtonElement>()
-const sizes = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 1 })
-
-function formatSize(bytes: number) {
-  const units = ['B', 'KB', 'MB', 'GB', 'TB']
-  let unit = 0
-  while (bytes >= 1024 && unit < units.length - 1) { bytes /= 1024; unit++ }
-  return `${sizes.format(bytes)} ${units[unit]}`
-}
 
 async function run<T>(label: string, failure: string, perform: () => Promise<T>) {
   if (busy.value || migration.value) return
@@ -131,7 +123,7 @@ onMounted(() => { void loadStorage() })
           <span class="pill" :class="info.isDefaultLibrary ? '' : 'pill-indigo'">{{ info.isDefaultLibrary ? '默认位置' : '自定义位置' }}</span>
         </div>
         <p class="path-display"><code>{{ info.libraryDir }}</code></p>
-        <p class="muted">已占用 <span class="number">{{ formatSize(info.libraryBytes) }}</span></p>
+        <p class="muted">已占用 <span class="number">{{ formatBytes(info.libraryBytes, true) }}</span></p>
         <div class="flex flex-wrap gap-2">
           <button ref="changeButton" type="button" class="btn" :disabled="!!busy" @click="chooseLocation">更改位置</button>
           <button type="button" class="btn" :disabled="!!busy" @click="openFolder('library')"><FolderOpen :size="16" aria-hidden="true" />打开文件夹</button>

@@ -62,7 +62,7 @@ CREATE TABLE IF NOT EXISTS prompt_templates (
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );`
 
-const schemaVersion = 5
+const schemaVersion = 6
 
 func Open(ctx context.Context, path string) (*sql.DB, error) {
 	abs, err := filepath.Abs(path)
@@ -136,9 +136,16 @@ func migrate(ctx context.Context, conn *sql.DB) error {
 	}
 	if version < 5 {
 		if _, err := tx.ExecContext(ctx, `ALTER TABLE materials RENAME COLUMN media_path TO stored_path;
-ALTER TABLE materials ADD COLUMN legacy_external_path TEXT NOT NULL DEFAULT '';
-PRAGMA user_version=5;`); err != nil {
+ALTER TABLE materials ADD COLUMN legacy_external_path TEXT NOT NULL DEFAULT '';`); err != nil {
 			return fmt.Errorf("升级可移植素材库: %w", err)
+		}
+	}
+	if version < 6 {
+		if _, err := tx.ExecContext(ctx, `
+CREATE INDEX IF NOT EXISTS idx_materials_active_catalog
+ON materials(COALESCE(folder_id,''), created_at DESC, id) WHERE COALESCE(is_deleted,0)=0;
+PRAGMA user_version=6;`); err != nil {
+			return fmt.Errorf("升级素材库目录索引: %w", err)
 		}
 	}
 	return tx.Commit()

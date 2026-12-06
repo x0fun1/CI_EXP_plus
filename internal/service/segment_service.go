@@ -1,6 +1,7 @@
 package service
 
 import (
+	"ci-trainer/internal/fileio"
 	"context"
 	"database/sql"
 	"encoding/base64"
@@ -199,7 +200,7 @@ func (s *SegmentService) save(sessionID string, startMs, endMs, durationMs int64
 	if _, err := tx.ExecContext(ctx, `UPDATE sessions SET status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?`, status, sessionID); err != nil {
 		return model.Segment{}, err
 	}
-	if err := writeAtomic(path, wav); err != nil {
+	if err := fileio.WriteAtomic(path, wav); err != nil {
 		return model.Segment{}, fmt.Errorf("保存录音文件: %w", err)
 	}
 	if err := tx.Commit(); err != nil {

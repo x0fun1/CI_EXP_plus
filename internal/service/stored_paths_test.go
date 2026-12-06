@@ -178,8 +178,8 @@ func TestPortableRecordingsAndReviewSurviveMovingData(t *testing.T) {
 	var startOnce, resumeOnce sync.Once
 	defer resumeOnce.Do(func() { close(resume) })
 	w.review.acquireModel = readyTestReviewModel
-	w.review.newEngine = func(ctx context.Context, _ string) (ASREngine, error) {
-		return testReviewEngine{transcribe: func(string) (string, error) {
+	w.review.newEngine = func(context.Context, string) (ASREngine, error) {
+		return testReviewEngine{transcribe: func(ctx context.Context, _ reviewClip) (string, error) {
 			startOnce.Do(func() { close(started) })
 			select {
 			case <-resume:

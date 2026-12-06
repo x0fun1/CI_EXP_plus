@@ -180,7 +180,9 @@ func TestMaterialPurgeRecoversStagedFilesAndPreservesExternalReferences(t *testi
 	if err := lib.AutoCleanExpiredTrash(); err != nil {
 		t.Fatal(err)
 	}
-	materialFileMissing(t, filepath.Join(files.Name(), staged))
+	if !bytes.Equal(content, materialFileBytes(t, filepath.Join(files.Name(), staged))) {
+		t.Fatal("recovery changed an unproven staged file")
+	}
 	outside := filepath.Join(root, "legacy.wav")
 	if err := os.WriteFile(outside, content, 0600); err != nil {
 		t.Fatal(err)

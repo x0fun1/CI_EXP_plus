@@ -9,6 +9,8 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+
+	"ci-trainer/internal/fileio"
 )
 
 const settingsFile = "config.json"
@@ -158,19 +160,7 @@ func (p *Paths) saveLocked(next settings) error {
 	if err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(p.DataDir, ".config-*")
-	if err != nil {
-		return fmt.Errorf("保存存储设置: %w", err)
-	}
-	defer os.Remove(f.Name())
-	_, err = f.Write(append(data, '\n'))
-	if err == nil {
-		err = f.Sync()
-	}
-	if err := errors.Join(err, f.Close()); err != nil {
-		return fmt.Errorf("保存存储设置: %w", err)
-	}
-	if err := os.Rename(f.Name(), filepath.Join(p.DataDir, settingsFile)); err != nil {
+	if err := fileio.WriteAtomic(filepath.Join(p.DataDir, settingsFile), append(data, '\n')); err != nil {
 		return fmt.Errorf("保存存储设置: %w", err)
 	}
 	p.settings = next

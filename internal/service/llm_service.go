@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 type LLMService struct {
@@ -111,25 +112,24 @@ Score is an integer from 0 to 100. Use empty arrays when there are no issues. Tr
 
 func buildPrompt(p model.LLMProfile, t model.PromptTemplate, segment model.Segment, history []string) (string, string, error) {
 	budget := p.MaxContextTokens - p.MaxOutputTokens
-	const placeholder = "{{context_history}}"
+	const systemSuffix = "\n\n" + feedbackInstruction
 	const historyPrefix = "\n\n前序原文（仅供理解语境）：\n"
-	occurrences := strings.Count(t.SystemPrompt, placeholder) + strings.Count(t.UserPromptTemplate, placeholder)
-	render := func(previous string) (string, string) {
-		replace := strings.NewReplacer("{{context_history}}", previous, "{{source_text}}", segment.SourceText, "{{target_text}}", segment.TargetText)
-		system := replace.Replace(t.SystemPrompt) + "\n\n" + feedbackInstruction
-		user := replace.Replace(t.UserPromptTemplate)
-		if previous != "" && occurrences == 0 {
-			user += historyPrefix + previous
-		}
-		return system, user
-	}
-	system, user := render("")
+	values := [3]string{segment.SourceText, segment.TargetText, ""}
 	// Custom providers offer no shared tokenizer. The UTF-8 byte count is a
-	// conservative estimate, with room for role and message framing tokens.
-	available := budget - inputBudget(system, user)
-	if available < 0 {
+	// conservative estimate. Check expansion before allocating either prompt.
+	available := budget - inputBudget(systemSuffix, "")
+	systemSize, systemCounts := measurePrompt(t.SystemPrompt, values, available)
+	userSize, userCounts := measurePrompt(t.UserPromptTemplate, values, available-systemSize)
+	if systemSize < 0 || userSize < 0 {
 		return "", "", fmt.Errorf("本段提示词、原文和译文超过可用输入预算（%d Token）。请增加最大上下文 Token 或减少预留的输出 Token", budget)
 	}
+	if !utf8.ValidString(t.SystemPrompt) || !utf8.ValidString(t.UserPromptTemplate) ||
+		(systemCounts[0] != 0 || userCounts[0] != 0) && !utf8.ValidString(values[0]) ||
+		(systemCounts[1] != 0 || userCounts[1] != 0) && !utf8.ValidString(values[1]) {
+		return "", "", errors.New("提示词或转写文本包含无效的 UTF-8")
+	}
+	available -= systemSize + userSize
+	occurrences := systemCounts[2] + userCounts[2]
 	if occurrences == 0 {
 		available -= len(historyPrefix)
 	}
@@ -146,9 +146,75 @@ func buildPrompt(p model.LLMProfile, t model.PromptTemplate, segment model.Segme
 		start--
 	}
 	if start < len(history) {
-		system, user = render(strings.Join(history[start:], "\n"))
+		values[2] = strings.Join(history[start:], "\n")
+		if !utf8.ValidString(values[2]) {
+			return "", "", errors.New("前序原文包含无效的 UTF-8")
+		}
 	}
-	return system, user, nil
+	var system, user strings.Builder
+	system.Grow(systemSize + len(systemSuffix) + len(values[2])*systemCounts[2])
+	appendHistory := occurrences == 0 && values[2] != ""
+	userSize += len(values[2]) * userCounts[2]
+	if appendHistory {
+		userSize += len(historyPrefix) + len(values[2])
+	}
+	user.Grow(userSize)
+	writePrompt(&system, t.SystemPrompt, values)
+	system.WriteString(systemSuffix)
+	writePrompt(&user, t.UserPromptTemplate, values)
+	if appendHistory {
+		user.WriteString(historyPrefix)
+		user.WriteString(values[2])
+	}
+	return system.String(), user.String(), nil
+}
+
+var promptKeys = [3]string{"{{source_text}}", "{{target_text}}", "{{context_history}}"}
+
+func measurePrompt(template string, values [3]string, budget int) (int, [3]int) {
+	var counts [3]int
+	size := len(template)
+	for i, key := range promptKeys {
+		counts[i] = strings.Count(template, key)
+		size -= counts[i] * len(key)
+	}
+	if size > budget {
+		return -1, counts
+	}
+	for i, count := range counts {
+		if count != 0 {
+			if len(values[i]) > (budget-size)/count {
+				return -1, counts
+			}
+			size += count * len(values[i])
+		}
+	}
+	return size, counts
+}
+
+func writePrompt(out *strings.Builder, template string, values [3]string) {
+	for template != "" {
+		i := strings.Index(template, "{{")
+		if i < 0 {
+			out.WriteString(template)
+			return
+		}
+		out.WriteString(template[:i])
+		template = template[i:]
+		n := 0
+		for k, key := range promptKeys {
+			if strings.HasPrefix(template, key) {
+				out.WriteString(values[k])
+				n = len(key)
+				break
+			}
+		}
+		if n == 0 {
+			out.WriteByte('{')
+			n = 1
+		}
+		template = template[n:]
+	}
 }
 
 func inputBudget(system, user string) int { return len(system) + len(user) + 48 }

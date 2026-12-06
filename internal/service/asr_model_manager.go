@@ -239,21 +239,34 @@ func (m *ASRModelManager) DownloadAndEnableASRModel(id, mirror string) error {
 		return errors.New("下载源无效")
 	}
 	m.mu.Lock()
-	if m.closed || m.w.ctx.Err() != nil {
-		m.mu.Unlock()
-		return context.Canceled
-	}
-	if m.jobs[id] != nil || m.inUse[id] > 0 {
-		m.mu.Unlock()
-		return errors.New("此模型已有任务正在使用")
-	}
-	if ready, _ := m.installed(pkg); ready {
-		info, err := m.activateLocked(pkg)
-		m.mu.Unlock()
-		if err == nil {
-			m.announceReady(info)
+	for evicted := false; ; evicted = true {
+		if m.closed || m.w.ctx.Err() != nil {
+			m.mu.Unlock()
+			return context.Canceled
 		}
-		return err
+		if m.jobs[id] != nil {
+			m.mu.Unlock()
+			return errors.New("此模型已有任务正在使用")
+		}
+		// Activating intact weights neither replaces them nor disturbs a review
+		// using this version of the model.
+		if ready, _ := m.installed(pkg); ready {
+			info, err := m.activateLocked(pkg)
+			m.mu.Unlock()
+			if err == nil {
+				m.announceReady(info)
+			}
+			return err
+		}
+		if m.inUse[id] == 0 {
+			break
+		}
+		m.mu.Unlock()
+		if evicted {
+			return errors.New("此模型已有任务正在使用")
+		}
+		m.w.review.evictIdleModel(id)
+		m.mu.Lock()
 	}
 	ctx, cancel := context.WithCancel(m.w.ctx)
 	progress := model.ASRDownloadProgress{ModelID: id, Phase: "downloading"}
@@ -318,6 +331,7 @@ func (m *ASRModelManager) CancelASRModelDownload(id string) error {
 }
 
 func (m *ASRModelManager) announceReady(info model.ASRModelInfo) {
+	m.w.review.retireInactiveModel(info.ID)
 	m.w.emit("asr:model_ready", info)
 	m.w.emit("asr:models_changed", info.ID)
 }
@@ -327,6 +341,7 @@ func (m *ASRModelManager) DeleteASRModel(id string) error {
 	if err != nil {
 		return err
 	}
+	m.w.review.evictIdleModel(id)
 	m.mu.Lock()
 	err = m.deleteLocked(pkg)
 	m.mu.Unlock()
@@ -424,6 +439,9 @@ func (m *ASRModelManager) installModel(ctx context.Context, pkg asrPackage, mirr
 	defer m.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if m.inUse[pkg.ID] > 0 {
+		return errors.New("此模型已有任务正在使用")
 	}
 	return m.promoteLocked(models, pkg.ID, staged)
 }

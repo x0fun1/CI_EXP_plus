@@ -4,7 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"path/filepath"
 	"runtime"
+	"time"
 
 	"ci-trainer/internal/model"
 	wailsruntime "github.com/wailsapp/wails/v2/pkg/runtime"
@@ -21,12 +23,21 @@ func (s *StorageService) GetStorageInfo() (model.StorageInfo, error) {
 }
 
 func (s *StorageService) currentStorageInfo() (model.StorageInfo, error) {
+	if err := s.w.ctx.Err(); err != nil {
+		return model.StorageInfo{}, err
+	}
 	dir := s.w.paths.LibraryDir()
+	usage := &s.w.libraryUsage
+	if usage.info.LibraryDir == dir && time.Now().Before(usage.expiresAt) {
+		return usage.info, nil
+	}
 	size, err := storageDirectoryBytes(s.w.ctx, dir)
 	if err != nil {
 		return model.StorageInfo{}, fmt.Errorf("统计素材库占用: %w", err)
 	}
-	return s.storageInfo(dir, size), nil
+	info := s.storageInfo(dir, size)
+	usage.store(info)
+	return info, nil
 }
 
 func (s *StorageService) storageInfo(dir string, size int64) model.StorageInfo {
@@ -127,12 +138,22 @@ func (s *StorageService) ChangeLibraryPath(newPath string) (result model.Storage
 		return result, err
 	}
 
-	copied, err := copyVerifiedTree(ctx, source, destination)
+	receiptPath := filepath.Join(s.w.paths.DataDir, libraryMoveReceiptName)
+	receipt, previous, resume, err := planLibraryMove(receiptPath, source, destination)
+	if err != nil {
+		return result, err
+	}
+	committed := false
+	defer func() {
+		if !committed && previous.ID != receipt.ID {
+			err = errors.Join(err, saveLibraryMoveReceipt(receiptPath, previous))
+		}
+	}()
+	copied, err := copyVerifiedTreeForMove(ctx, source, destination, receipt.ID, resume)
 	if err != nil {
 		return result, fmt.Errorf("迁移素材库: %w", err)
 	}
 	defer copied.close()
-	committed := false
 	defer func() {
 		if !committed {
 			err = migrationRollbackError(err, copied.rollback())
@@ -147,8 +168,11 @@ func (s *StorageService) ChangeLibraryPath(newPath string) (result model.Storage
 	}
 	committed = true
 	result = s.storageInfo(s.w.paths.LibraryDir(), size)
+	s.w.libraryUsage.store(result)
 	if err := copied.cleanSource(ctx); err != nil {
 		result.CleanupWarning = fmt.Sprintf("素材库已迁移，但旧目录中有文件未能清理：%v", err)
+	} else if err := saveLibraryMoveReceipt(receiptPath, libraryMoveReceipt{}); err != nil {
+		result.CleanupWarning = fmt.Sprintf("素材库已迁移，但无法移除迁移记录：%v", err)
 	}
 	return result, nil
 }

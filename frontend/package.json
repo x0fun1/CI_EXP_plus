@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite --strictPort",
+    "test": "node --test",
     "typecheck": "vue-tsc --noEmit",
     "build": "npm run typecheck && vite build"
   },
@@ -16,6 +17,7 @@
   "devDependencies": {
     "@vitejs/plugin-vue": "^6.0.0",
     "autoprefixer": "^10.4.21",
+    "fast-check": "4.11.0",
     "postcss": "^8.5.6",
     "tailwindcss": "^3.4.19",
     "typescript": "~5.9.3",

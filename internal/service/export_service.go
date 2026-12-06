@@ -2,6 +2,7 @@ package service
 
 import (
 	"ci-trainer/internal/db"
+	"ci-trainer/internal/fileio"
 	"ci-trainer/internal/media"
 	"ci-trainer/internal/model"
 	"context"
@@ -81,7 +82,7 @@ func (s *ExportService) writeMergedAudio(dest string, session model.Session, seg
 		return err
 	}
 	defer os.Remove(output.Name())
-	_, copyErr := io.Copy(output, materialReader{ctx: s.w.ctx, Reader: wave.file})
+	_, copyErr := io.Copy(output, fileio.Reader{Context: s.w.ctx, Source: wave.file})
 	if copyErr == nil {
 		copyErr = output.Sync()
 	}
@@ -112,7 +113,7 @@ func (s *ExportService) ExportMarkdown(sessionID string) (string, error) {
 	if err := s.checkDestination(dest, session, segments); err != nil {
 		return "", err
 	}
-	if err := writeAtomic(dest, []byte(markdownReport(session, segments))); err != nil {
+	if err := fileio.WriteAtomic(dest, []byte(markdownReport(session, segments))); err != nil {
 		return "", fmt.Errorf("保存 Markdown: %w", err)
 	}
 	return dest, nil

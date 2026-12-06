@@ -14,11 +14,10 @@ const (
 	youdaoID     = "youdao-r2t2"
 )
 
-// ASREngine owns one loaded recognizer for the lifetime of a review job.
+// ASREngine owns a native process, with individually cancellable requests.
 type ASREngine interface {
-	ModelID() string
-	Load(modelDir string) error
-	TranscribeWAV(wavPath string) (string, error)
+	Load(ctx context.Context, modelDir string) error
+	Transcribe(ctx context.Context, clip reviewClip) (string, error)
 	Close() error
 }
 
@@ -38,9 +37,7 @@ type senseVoiceEngine struct {
 	proc *nativeASR
 }
 
-func (e *senseVoiceEngine) ModelID() string { return senseVoiceID }
-
-func (e *senseVoiceEngine) Load(dir string) error {
+func (e *senseVoiceEngine) Load(ctx context.Context, dir string) error {
 	if e.proc != nil {
 		return errors.New("SenseVoice-Small 已加载")
 	}
@@ -48,23 +45,19 @@ func (e *senseVoiceEngine) Load(dir string) error {
 	if err != nil {
 		return err
 	}
-	deadline, cancel := context.WithTimeout(e.ctx, 90*time.Second)
+	deadline, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 	e.proc, err = openNative(e.ctx, deadline, model)
 	return err
 }
 
-func (e *senseVoiceEngine) TranscribeWAV(path string) (string, error) {
+func (e *senseVoiceEngine) Transcribe(ctx context.Context, clip reviewClip) (string, error) {
 	if e.proc == nil {
 		return "", errors.New("SenseVoice-Small 尚未加载")
 	}
-	deadline, cancel := context.WithTimeout(e.ctx, 5*time.Minute)
+	deadline, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
-	texts, err := e.proc.recognize(deadline, path)
-	if err != nil {
-		return "", err
-	}
-	return texts[0], nil
+	return e.proc.recognize(deadline, clip.span)
 }
 
 func (e *senseVoiceEngine) Close() error {

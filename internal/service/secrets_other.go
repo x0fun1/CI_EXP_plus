@@ -3,23 +3,27 @@
 package service
 
 import (
+	"ci-trainer/internal/fileio"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
 	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 )
 
+var secretKeyMu sync.Mutex
+
 func (w *Workspace) protect(data []byte, encrypt bool) ([]byte, error) {
-	w.key.Lock()
-	defer w.key.Unlock()
+	secretKeyMu.Lock()
+	defer secretKeyMu.Unlock()
 	path := filepath.Join(w.root, "credentials.key")
 	key, err := os.ReadFile(path)
 	if encrypt && errors.Is(err, os.ErrNotExist) {
 		key = make([]byte, 32)
 		if _, err = rand.Read(key); err == nil {
-			err = writeAtomic(path, key)
+			err = fileio.WriteAtomic(path, key)
 		}
 	}
 	if err != nil {

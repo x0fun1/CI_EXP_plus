@@ -47,10 +47,18 @@ func (w *Workspace) materialMediaPath(locator string) (string, error) {
 	if filepath.IsAbs(locator) { // Old libraries can reference externally owned files.
 		return filepath.Clean(locator), nil
 	}
-	if managedMaterialName(locator) == "" || strings.HasPrefix(locator, `\`) || (len(locator) > 1 && locator[1] == ':') {
+	name := materialLocatorName(locator)
+	if name == "" {
 		return "", errors.New("素材文件路径无效")
 	}
-	return w.ResolveMaterialAbsPath(filepath.ToSlash(locator))
+	return w.ResolveMaterialAbsPath(filepath.ToSlash(name))
+}
+
+func materialLocatorName(locator string) string {
+	if strings.HasPrefix(locator, `\`) || (len(locator) > 1 && locator[1] == ':') {
+		return ""
+	}
+	return managedMaterialName(locator)
 }
 
 func (w *Workspace) isManagedSourcePath(path string) bool {

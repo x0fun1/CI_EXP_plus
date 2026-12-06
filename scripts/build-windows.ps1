@@ -11,11 +11,10 @@ if ($release -and ([string]::IsNullOrWhiteSpace($ReleaseDirectory) -or $ModelDir
     throw 'Supply a release directory without -ModelDirectory or -BundleFFmpeg.'
 }
 $previousEnvironment = @{}
-foreach ($name in @('Path', 'CGO_ENABLED', 'CI_TRAINER_DATA_DIR', 'CI_TRAINER_NSIS_RUNTIME_DIR', 'CI_TRAINER_NSIS_INSTALLER')) {
+foreach ($name in @('Path', 'CGO_ENABLED', 'CI_TRAINER_NSIS_RUNTIME_DIR', 'CI_TRAINER_NSIS_INSTALLER')) {
     $previousEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
 }
 $scratch = $null
-$placeholder = $null
 Push-Location -LiteralPath $project
 try {
     $go = (Get-Command go.exe -ErrorAction Stop).Source
@@ -44,20 +43,11 @@ try {
     $output = Join-Path $project 'build\bin'
     New-Item -ItemType Directory -Path $output -Force | Out-Null
     $output = (Resolve-Path -LiteralPath $output).Path
-    $scratch = Join-Path $output ('.windows-build-' + [Guid]::NewGuid().ToString('N'))
-    New-Item -ItemType Directory -Path $scratch | Out-Null
-    $env:CI_TRAINER_DATA_DIR = Join-Path $scratch 'app-data'
-
-    $dist = Join-Path $project 'frontend\dist'
-    New-Item -ItemType Directory -Path $dist -Force | Out-Null
-    if (!(Get-ChildItem -LiteralPath $dist -Force | Select-Object -First 1)) {
-        # Wails builds the binding generator before compiling the frontend.
-        $placeholder = Join-Path $dist '.wails-build-placeholder'
-        New-Item -ItemType File -Path $placeholder | Out-Null
-    }
-
-    $buildArgs = @('build', '-platform', "windows/$architecture", '-nosyncgomod')
+    # The frontend uses the typed window.go bridge, not generated declarations.
+    $buildArgs = @('build', '-platform', "windows/$architecture", '-nosyncgomod', '-skipbindings')
     if ($release) {
+        $scratch = Join-Path $output ('.windows-build-' + [Guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $scratch | Out-Null
         if (!(Get-Command makensis.exe -ErrorAction SilentlyContinue)) {
             foreach ($programs in @(${env:ProgramFiles(x86)}, $env:ProgramFiles)) {
                 if (!$programs) { continue }
@@ -136,9 +126,6 @@ try {
     Pop-Location
     foreach ($name in $previousEnvironment.Keys) {
         [Environment]::SetEnvironmentVariable($name, $previousEnvironment[$name], 'Process')
-    }
-    if ($placeholder -and (Test-Path -LiteralPath $placeholder -PathType Leaf)) {
-        Remove-Item -LiteralPath $placeholder
     }
     if ($scratch -and (Test-Path -LiteralPath $scratch -PathType Container)) {
         $resolvedScratch = (Resolve-Path -LiteralPath $scratch).Path

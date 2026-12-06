@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -19,6 +21,8 @@ func NewMaterialService(w *Workspace) *MaterialService { return &MaterialService
 
 const materialSelect = `SELECT m.id,m.name,COALESCE(NULLIF(m.stored_path,''),m.legacy_external_path),m.media_type,m.duration_ms,m.size_bytes,
 	COALESCE(m.folder_id,''),COALESCE(m.is_deleted,0),m.deleted_at,m.created_at FROM materials m`
+
+const activeMaterialPage = ` WHERE COALESCE(m.folder_id,'')=? AND COALESCE(m.is_deleted,0)=0 ORDER BY m.created_at DESC,m.id`
 
 const folderSelect = `SELECT f.id,f.name,COALESCE(f.is_deleted,0),f.deleted_at,f.created_at,
 	COUNT(m.id),COALESCE(SUM(m.size_bytes),0) FROM material_folders f LEFT JOIN materials m
@@ -179,7 +183,7 @@ func (s *MaterialService) ListMaterialsAndFolders(folderID string) (model.Materi
 	if err != nil {
 		return model.MaterialListing{}, missing(err, "可用文件夹")
 	}
-	out.Materials, err = materialRows(ctx, tx, ` WHERE COALESCE(m.folder_id,'')=? AND COALESCE(m.is_deleted,0)=0 ORDER BY m.created_at DESC,m.id`, folderID)
+	out.Materials, err = materialRows(ctx, tx, activeMaterialPage, folderID)
 	if err != nil {
 		return model.MaterialListing{}, err
 	}
@@ -196,10 +200,40 @@ func (s *MaterialService) ListMaterialsAndFolders(folderID string) (model.Materi
 }
 
 func (s *MaterialService) resolveMaterialListingPaths(items []model.Material) {
+	if len(items) == 0 {
+		return
+	}
 	s.w.libraryRead.RLock()
 	defer s.w.libraryRead.RUnlock()
+	dir := s.w.paths.LibraryDir()
+	files, _, _ := openPlainStorageRoot(dir)
+	if files != nil {
+		defer files.Close()
+	}
 	for i := range items {
-		items[i].MediaPath, _ = s.w.materialMediaPath(items[i].MediaPath)
+		locator := items[i].MediaPath
+		if filepath.IsAbs(locator) {
+			items[i].MediaPath = filepath.Clean(locator) // Explicit legacy external path.
+			continue
+		}
+		items[i].MediaPath = ""
+		name := materialLocatorName(locator)
+		if files == nil || name == "" {
+			continue
+		}
+		path := filepath.Join(dir, name)
+		info, err := files.Lstat(name)
+		if errors.Is(err, os.ErrNotExist) || (err == nil && info.Mode().IsRegular()) {
+			items[i].MediaPath = path
+			continue
+		}
+		// A legacy relative link may still name a regular file in the library.
+		// Use the same confined handle to resolve it, without following escapes.
+		if err == nil && info.Mode().Type()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+			if target, err := files.Stat(name); err == nil && target.Mode().IsRegular() {
+				items[i].MediaPath = path
+			}
+		}
 	}
 }
 

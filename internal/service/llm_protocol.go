@@ -78,7 +78,7 @@ func llmEndpoint(p model.LLMProfile, list bool) (*url.URL, string, error) {
 		if !list {
 			name, _ := strings.CutPrefix(p.ModelName, "models/")
 			if name == "" || strings.ContainsAny(name, "/\\:?#%") {
-				return nil, "", errors.New("Gemini 模型名称应为 gemini-… 或 models/gemini-…")
+				return nil, "", errors.New("模型名称应使用 Gemini 的 gemini-… 或 models/gemini-… 格式")
 			}
 			u.Path += "/" + name + ":generateContent"
 		}
@@ -166,7 +166,7 @@ func (s *LLMService) generate(ctx context.Context, p model.LLMProfile, system, u
 		text, finish = strings.Join(parts, ""), reply.StopReason
 	case "gemini":
 		if reply.PromptFeedback.BlockReason != "" {
-			return "", fmt.Errorf("Gemini 拒绝了请求（%s）", reply.PromptFeedback.BlockReason)
+			return "", fmt.Errorf("请求被 Gemini 拒绝（%s）", reply.PromptFeedback.BlockReason)
 		}
 		if len(reply.Candidates) > 0 {
 			var parts []string

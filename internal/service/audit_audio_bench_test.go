@@ -76,6 +76,9 @@ func BenchmarkAuditCachedASRReview(b *testing.B) {
 			if err != nil {
 				b.Fatal(err)
 			}
+			if err := w.paths.SetActiveASRModel(fixture.id); err != nil {
+				b.Fatal(err)
+			}
 			w.review.acquireModel = func() (model.ASRModelInfo, func(), error) {
 				return model.ASRModelInfo{ID: fixture.id, ModelDir: dir, Name: fixture.id}, func() {}, nil
 			}

@@ -5,6 +5,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
@@ -127,6 +128,81 @@ func TestASRInstallSelectAndDeleteModels(t *testing.T) {
 	if _, _, err := reopened.acquireActive(); !errors.Is(err, errNoActiveASRModel) {
 		t.Fatalf("deleting the active model left a selection: %v", err)
 	}
+}
+
+func TestASRManagerRespectsResidentEngineLease(t *testing.T) {
+	weights := []byte("validated weights")
+	server := asrTestServer(t, map[string][]byte{"/weights": weights})
+	artifact := asrTestArtifact(server.URL+"/weights", "weights.bin", weights)
+	a := asrPackage{ID: "a", Files: []asrDownloadFile{artifact}, Required: []string{artifact.Name}}
+	b := a
+	b.ID = "b"
+	w := testWorkspace(t, t.TempDir())
+	m, review := w.models, w.review
+	m.packages = []asrPackage{a, b}
+	for _, pkg := range []asrPackage{b, a} {
+		if err := m.DownloadAndEnableASRModel(pkg.ID, "default"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var closed []string
+	review.newEngine = func(_ context.Context, id string) (ASREngine, error) {
+		return testReviewEngine{close: func() {
+			// Closing the worker must precede any directory rename or removal.
+			if _, err := os.Stat(filepath.Join(w.root, "models", id, artifact.Name)); err != nil {
+				t.Errorf("model %s was moved before its engine closed: %v", id, err)
+			}
+			closed = append(closed, id)
+		}}, nil
+	}
+	borrow := func(id string) *residentASR {
+		t.Helper()
+		info, release, err := m.acquireActive()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.ID != id {
+			release()
+			t.Fatalf("active model %s, want %s", info.ID, id)
+		}
+		item, err := review.borrowEngine(w.ctx, info, release)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return item
+	}
+	first := borrow(a.ID)
+	if err := m.DownloadAndEnableASRModel(a.ID, "default"); err != nil {
+		t.Fatalf("activate ready weights during a review: %v", err)
+	}
+	if err := m.SetActiveASRModel(b.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.DeleteASRModel(a.ID); err == nil || len(closed) != 0 {
+		t.Fatalf("a busy engine must survive selection and reject deletion: %v, closed=%v", err, closed)
+	}
+	review.returnEngine(first, true)
+	if err := m.DeleteASRModel(a.ID); err != nil || strings.Join(closed, ",") != "a" {
+		t.Fatalf("the former selection should retire before deletion: %v, closed=%v", err, closed)
+	}
+
+	idle := borrow(b.ID)
+	review.returnEngine(idle, true)
+	path := filepath.Join(idle.info.ModelDir, artifact.Name)
+	if err := os.Truncate(path, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.DownloadAndEnableASRModel(b.ID, "default"); err != nil {
+		t.Fatalf("repair a model once the idle engine releases its lease: %v", err)
+	}
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, weights) || strings.Join(closed, ",") != "a,b" {
+		t.Fatalf("repaired model: %q, closed=%v, err=%v", got, closed, err)
+	}
+	review.returnEngine(borrow(b.ID), true)
+	if err := m.DeleteASRModel(b.ID); err != nil || strings.Join(closed, ",") != "a,b,b" {
+		t.Fatalf("delete an idle model: %v, closed=%v", err, closed)
+	}
+	assertASRModelsDirEmpty(t, m)
 }
 
 func TestASRInstallTarBzipAndAlternateMirrorManifest(t *testing.T) {

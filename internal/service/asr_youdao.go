@@ -29,8 +29,9 @@ const (
 )
 
 type youdaoEngine struct {
-	ctx  context.Context
-	proc *youdaoProcess
+	ctx   context.Context
+	proc  *youdaoProcess
+	audio []byte
 }
 
 type youdaoProcess struct {
@@ -42,14 +43,12 @@ type youdaoProcess struct {
 	stderr          diagnosticTail
 }
 
-func (e *youdaoEngine) ModelID() string { return youdaoID }
-
-func (e *youdaoEngine) Load(dir string) error {
+func (e *youdaoEngine) Load(ctx context.Context, dir string) error {
 	if e.proc != nil {
 		return errors.New("有道 Confucius4-R2T2 已加载")
 	}
 	var err error
-	e.proc, err = startYoudao(e.ctx, dir)
+	e.proc, err = startYoudao(e.ctx, ctx, dir)
 	return err
 }
 
@@ -60,8 +59,8 @@ func youdaoExecutable() string {
 	return "llama-server"
 }
 
-func startYoudao(parent context.Context, dir string) (*youdaoProcess, error) {
-	if err := parent.Err(); err != nil {
+func startYoudao(parent, startup context.Context, dir string) (*youdaoProcess, error) {
+	if err := startup.Err(); err != nil {
 		return nil, err
 	}
 	binary := filepath.Join(dir, youdaoRuntime, youdaoExecutable())
@@ -112,9 +111,9 @@ func startYoudao(parent context.Context, dir string) (*youdaoProcess, error) {
 		p.waitErr = cmd.Wait()
 		close(p.done)
 	}()
-	startup, end := context.WithTimeout(ctx, 2*time.Minute)
+	deadline, end := context.WithTimeout(startup, 2*time.Minute)
 	defer end()
-	if err := p.waitReady(startup); err != nil {
+	if err := p.waitReady(deadline); err != nil {
 		p.close()
 		return nil, err
 	}
@@ -186,32 +185,31 @@ func (p *youdaoProcess) failure(message string, err error) error {
 	return errors.New(message)
 }
 
-func (e *youdaoEngine) TranscribeWAV(path string) (string, error) {
+func (e *youdaoEngine) Transcribe(ctx context.Context, clip reviewClip) (string, error) {
 	if e.proc == nil {
 		return "", errors.New("有道 Confucius4-R2T2 尚未加载")
 	}
-	wave, err := openReviewWave(path)
-	if err != nil {
-		return "", err
-	}
-	defer wave.file.Close()
 	// Bound the audio encoder's memory and prompt size. Each request stays
 	// within the current source or interpretation cut, so roles cannot mix.
-	const chunkSamples = 30 * reviewSampleRate
+	const chunkSamples = 30 * media.PCMRate
 	var parts []string
-	for start := int64(0); start < wave.samples; start += chunkSamples {
-		if err := e.ctx.Err(); err != nil {
+	for start := int64(0); start < clip.span.Samples; start += chunkSamples {
+		if err := ctx.Err(); err != nil {
 			return "", err
 		}
-		size := 2 * min(int64(chunkSamples), wave.samples-start)
-		header := reviewWAVHeader(uint32(size))
-		audio := make([]byte, int(size)+len(header))
+		size := media.PCMFrameBytes * min(int64(chunkSamples), clip.span.Samples-start)
+		header := media.WAVHeader(uint32(size))
+		needed := int(size) + len(header)
+		if cap(e.audio) < needed {
+			e.audio = make([]byte, needed)
+		}
+		audio := e.audio[:needed]
 		copy(audio, header[:])
-		if _, err := wave.file.ReadAt(audio[len(header):], wave.dataOffset+2*start); err != nil {
+		if _, err := clip.pcm.ReadAt(audio[len(header):], media.PCMFrameBytes*start); err != nil {
 			return "", err
 		}
-		ctx, cancel := context.WithTimeout(e.ctx, 3*time.Minute)
-		text, err := e.proc.transcribe(ctx, audio)
+		deadline, cancel := context.WithTimeout(ctx, 3*time.Minute)
+		text, err := e.proc.transcribe(deadline, audio)
 		cancel()
 		if err != nil {
 			return "", err

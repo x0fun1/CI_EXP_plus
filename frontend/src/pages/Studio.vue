@@ -1,10 +1,12 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { AudioLines, Check, ChevronRight, Flag, FolderOpen, LoaderCircle, Mic, Pause, Play, RotateCcw, Square, TriangleAlert, Volume2, X } from 'lucide-vue-next'
 import WaveSurfer from 'wavesurfer.js'
 import Regions from 'wavesurfer.js/dist/plugins/regions.esm.js'
 import { clock, errorText, mergeSegment, services, type Segment, type Session } from '../api'
+import { boundedRecordingEnd, nextCueAfter, normalizeCuePoints } from '../cues'
 import { Microphone, wavBase64 } from '../recorder'
+import { waveformPeaks } from '../waveform_peaks'
 
 const props = defineProps<{ session: Session; importing: boolean; importError: string }>()
 const emit = defineEmits<{ locked: [value: boolean]; session: [value: Session]; review: []; browse: [] }>()
@@ -33,9 +35,9 @@ const microphone = new Microphone()
 const duration = computed(() => props.session.durationMs)
 const latestEnd = computed(() => segments.value.at(-1)?.sourceEndMs ?? 0)
 const locked = computed(() => ['preparing', 'cue', 'recording', 'saving', 'unsaved'].includes(phase.value) || ending.value)
-const editable = computed(() => ['ready', 'paused'].includes(phase.value) && loaded.value && !ending.value)
+const editable = computed(() => ['ready', 'paused'].includes(phase.value) && loaded.value && !ending.value && !props.importing)
 const canEditCue = computed(() => editable.value && mode.value === 'preset' && !cueSaving.value)
-const nextCue = computed(() => mode.value === 'preset' ? cues.value.find(ms => ms > segmentStart.value) : undefined)
+const nextCue = computed(() => mode.value === 'preset' ? nextCueAfter(cues.value, segmentStart.value) : undefined)
 const segmentStart = ref(0)
 
 let segmentEnd = 0
@@ -44,7 +46,9 @@ let lastMeter = 0
 let sampleFrame = 0
 let wave: WaveSurfer | undefined
 let regions: Regions | undefined
-let peaks: Float32Array = new Float32Array([0, 0])
+let peaks = new Float32Array([0, 0])
+const markers = new Map<number, { region: ReturnType<Regions['addRegion']>; label: HTMLSpanElement }>()
+let markerResize: ResizeObserver | undefined
 let fallback = false
 let wav: Blob | undefined
 let active = true
@@ -76,19 +80,45 @@ watch(editable, value => wave?.setOptions({ interact: value }))
 
 function drawMarkers() {
   if (!regions || !wave?.getDuration()) return
-  regions.clearRegions()
   const saved = new Set(segments.value.map(segment => segment.sourceEndMs))
-  const points = [...new Set([...cues.value, ...saved])].filter(ms => ms < duration.value).sort((a, b) => a - b)
-  for (const [index, ms] of points.entries()) {
-    const label = document.createElement('span')
-    label.style.cssText = 'display:inline-block;border-radius:4px;background:#4338ca;color:white;font:10px/16px monospace;padding:0 4px'
-    label.textContent = String(index + 1)
-    label.title = clock(ms, true)
-    const marker = regions.addRegion({ id: String(ms), start: ms / 1000, drag: canEditCue.value && ms > latestEnd.value && !saved.has(ms), resize: false, color: 'transparent', content: label })
-    if (marker.element) {
-      marker.element.style.borderLeft = `2px dashed ${saved.has(ms) ? '#10b981' : '#818cf8'}`
-      marker.element.style.width = '12px'
+  const points = normalizeCuePoints([...cues.value, ...saved], duration.value)
+  const current = new Set(points)
+  for (const [ms, marker] of markers) {
+    if (!current.has(ms)) {
+      marker.region.remove()
+      markers.delete(ms)
     }
+  }
+  // WaveSurfer measures all earlier labels for each content region. Place
+  // our labels in a few lanes by position instead; every tick stays draggable.
+  const laneEnds = [0, 0, 0, 0, 0]
+  const width = wave.getWidth()
+  for (const [index, ms] of points.entries()) {
+    const drag = canEditCue.value && ms > latestEnd.value && !saved.has(ms)
+    let marker = markers.get(ms)
+    if (!marker) {
+      const label = document.createElement('span')
+      label.style.cssText = 'position:absolute;left:0;white-space:nowrap;pointer-events:none;border-radius:4px;background:#4338ca;color:white;font:10px/16px monospace;padding:0 4px'
+      const region = regions.addRegion({ id: String(ms), start: ms / 1000, drag, resize: false, color: 'transparent' })
+      if (region.element) {
+        region.element.style.width = '12px'
+        region.element.append(label)
+      }
+      marker = { region, label }
+      markers.set(ms, marker)
+    }
+    if (marker.region.drag !== drag) marker.region.setOptions({ drag })
+    if (marker.region.start !== ms / 1000) marker.region.setOptions({ start: ms / 1000, end: ms / 1000 })
+    const text = String(index + 1)
+    const x = width * ms / duration.value
+    const lane = laneEnds.findIndex(end => x >= end)
+    if (lane >= 0) laneEnds[lane] = x + text.length * 7 + 10
+    if (marker.label.textContent !== text) marker.label.textContent = text
+    marker.label.hidden = lane < 0
+    if (lane >= 0) marker.label.style.top = `${lane * 18}px`
+    if (!marker.region.element) continue
+    marker.region.element.title = `${text} · ${clock(ms, true)}`
+    marker.region.element.style.borderLeft = `2px dashed ${saved.has(ms) ? '#10b981' : '#818cf8'}`
   }
 }
 
@@ -107,6 +137,8 @@ function setupWave() {
   })
   rebuildColors()
   wave.on('ready', drawMarkers)
+  markerResize = new ResizeObserver(drawMarkers)
+  markerResize.observe(waveform.value)
   wave.on('click', fraction => {
     if (!editable.value) return
     const ms = Math.round(fraction * duration.value)
@@ -129,7 +161,10 @@ function setupWave() {
 async function saveCues(points: number[]) {
   if (!canEditCue.value) return
   cueSaving.value = true
-  try { cues.value = await services().SegmentService.SetCuePoints(props.session.id, points) }
+  try {
+    const saved = await services().SegmentService.SetCuePoints(props.session.id, normalizeCuePoints(points, duration.value))
+    cues.value = normalizeCuePoints(saved, duration.value)
+  }
   catch (cause) { error.value = errorText(cause) }
   finally { cueSaving.value = false; drawMarkers() }
 }
@@ -174,11 +209,16 @@ function startFrames() {
 
 async function loadSource() {
   const audio = player.value!
-  audio.src = await services().SessionService.SourceURL(props.session.id)
+  const url = await services().SessionService.SourceURL(props.session.id)
   if (!active) return
-  fallback = audio.src.includes('/media/preview/')
-  await nextTick()
-  if (active) setupWave()
+  fallback = url.includes('/media/preview/')
+  audio.src = url
+  try { peaks = await waveformPeaks(props.session.id) }
+  catch (cause) { if (active) waveError.value = errorText(cause) }
+  if (active) {
+    setupWave()
+    waveLoading.value = false
+  }
 }
 
 function metadata() {
@@ -234,9 +274,12 @@ function pause() {
   phase.value = 'paused'
 }
 
-async function startRecording(end: number) {
+async function startRecording(requestedEnd: number) {
   const audio = player.value
-  if (!audio || phase.value !== 'playing' || end <= segmentStart.value) return
+  if (!audio || phase.value !== 'playing') return
+  // Space and the media end event can arrive before the next timeupdate/RAF.
+  const end = boundedRecordingEnd(segmentStart.value, requestedEnd, duration.value, nextCue.value)
+  if (end === undefined) return
   phase.value = 'cue'
   audio.pause()
   audio.currentTime = Math.min(audio.duration, end / 1000)
@@ -261,11 +304,11 @@ async function startRecording(end: number) {
 }
 
 function manualCut() {
-  if (player.value) void startRecording(Math.min(duration.value, Math.round(player.value.currentTime * 1000)))
+  if (player.value) void startRecording(Math.round(player.value.currentTime * 1000))
 }
 
 function endOfSource() {
-  if (phase.value === 'playing') void startRecording(nextCue.value ?? duration.value)
+  void startRecording(duration.value)
 }
 
 async function saveRecording() {
@@ -298,7 +341,7 @@ async function discardRecording() {
 }
 
 async function finish() {
-  if (!segments.value.length || locked.value || sessionFinishing) return
+  if (!segments.value.length || locked.value || props.importing || sessionFinishing) return
   sessionFinishing = true
   ending.value = true
   player.value?.pause()
@@ -324,21 +367,16 @@ function shortcut(event: KeyboardEvent) {
 onMounted(async () => {
   window.addEventListener('keydown', shortcut)
   try {
-    const { SegmentService, SessionService } = services()
+    const { SegmentService } = services()
     const [history, points] = await Promise.all([SegmentService.ListSegments(props.session.id), SegmentService.GetCuePoints(props.session.id)])
     if (!active) return
     segments.value = history
-    cues.value = points
+    cues.value = normalizeCuePoints(points, duration.value)
     mode.value = cues.value.length ? 'preset' : 'blind'
     segmentStart.value = latestEnd.value
     position.value = latestEnd.value
     if (props.session.status === 'completed') phase.value = 'completed'
     await loadSource()
-    void SessionService.Waveform(props.session.id).then(async data => {
-      if (!active || !player.value) return
-      peaks = new Float32Array(data)
-      await wave?.load(player.value.src, [peaks], duration.value / 1000)
-    }).catch(cause => { if (active) waveError.value = errorText(cause) }).finally(() => { if (active) waveLoading.value = false })
   } catch (cause) { if (active) error.value = errorText(cause) }
 })
 
@@ -346,6 +384,7 @@ onBeforeUnmount(() => {
   active = false
   cancelAnimationFrame(sampleFrame)
   themeObserver?.disconnect()
+  markerResize?.disconnect()
   window.removeEventListener('keydown', shortcut)
   player.value?.pause()
   wave?.destroy()
@@ -361,7 +400,7 @@ onBeforeUnmount(() => {
         <h1 class="page-title">交传练习室</h1>
         <div class="muted mt-2 flex items-center gap-2.5"><span class="max-w-[45vw] truncate" :title="session.title">{{ session.title }}</span><span aria-hidden="true">·</span><span class="number">{{ clock(duration) }}</span></div>
       </div>
-      <button v-if="phase !== 'completed' && segments.length" type="button" class="btn" :disabled="locked" @click="finish"><Flag :size="15" />结束练习并进入复盘</button>
+      <button v-if="phase !== 'completed' && segments.length" type="button" class="btn" :disabled="locked || importing" @click="finish"><Flag :size="15" />结束练习并进入复盘</button>
     </header>
 
     <div v-if="error || importError" class="notice-error mb-4" role="alert"><TriangleAlert :size="17" class="mt-0.5 shrink-0" /><span>{{ error || importError }}</span></div>

@@ -24,13 +24,20 @@ type reviewInput struct {
 }
 
 type testReviewEngine struct {
-	transcribe func(string) (string, error)
+	load       func(context.Context, string) error
+	transcribe func(context.Context, reviewClip) (string, error)
 	close      func()
 }
 
-func (e testReviewEngine) ModelID() string                           { return "test-model" }
-func (e testReviewEngine) Load(string) error                         { return nil }
-func (e testReviewEngine) TranscribeWAV(path string) (string, error) { return e.transcribe(path) }
+func (e testReviewEngine) Load(ctx context.Context, dir string) error {
+	if e.load != nil {
+		return e.load(ctx, dir)
+	}
+	return nil
+}
+func (e testReviewEngine) Transcribe(ctx context.Context, clip reviewClip) (string, error) {
+	return e.transcribe(ctx, clip)
+}
 func (e testReviewEngine) Close() error {
 	if e.close != nil {
 		e.close()
@@ -102,11 +109,11 @@ func TestReviewPipelineUsesExactInterleavedAudioAndReusesCache(t *testing.T) {
 		if id != "test-model" {
 			return nil, fmt.Errorf("unexpected selected model %s", id)
 		}
-		return testReviewEngine{transcribe: func(path string) (string, error) {
+		return testReviewEngine{transcribe: func(_ context.Context, clip reviewClip) (string, error) {
 			if calls >= len(inputs) {
 				return "", errors.New("extra recognition request")
 			}
-			if err := checkReviewSamples(path, inputs[calls]); err != nil {
+			if err := checkReviewClip(clip, inputs[calls]); err != nil {
 				return "", err
 			}
 			text := replies[calls]
@@ -128,7 +135,7 @@ func TestReviewPipelineUsesExactInterleavedAudioAndReusesCache(t *testing.T) {
 	}
 	var failedCalls int
 	review.newEngine = func(context.Context, string) (ASREngine, error) {
-		return testReviewEngine{transcribe: func(string) (string, error) {
+		return testReviewEngine{transcribe: func(context.Context, reviewClip) (string, error) {
 			failedCalls++
 			if failedCalls == 2 {
 				return "", errors.New("fixture failed on target")
@@ -159,9 +166,9 @@ func TestCancelReviewWaitsForEngineReleaseAndKeepsMerge(t *testing.T) {
 	canClose := make(chan struct{})
 	var unlock sync.Once
 	t.Cleanup(func() { unlock.Do(func() { close(canClose) }) })
-	review.newEngine = func(ctx context.Context, _ string) (ASREngine, error) {
+	review.newEngine = func(context.Context, string) (ASREngine, error) {
 		return testReviewEngine{
-			transcribe: func(string) (string, error) {
+			transcribe: func(ctx context.Context, _ reviewClip) (string, error) {
 				close(started)
 				<-ctx.Done()
 				return "", ctx.Err()
@@ -248,6 +255,27 @@ func writeReviewFixture(t *testing.T, path string, spans []reviewInput) {
 	}
 }
 
+func reviewWAVHeader(dataBytes uint32) [44]byte { return media.WAVHeader(dataBytes) }
+
+// Serialize a test clip so the property suite can also exercise WAV round trips.
+func (wave *reviewWave) cut(ctx context.Context, path string, start, end int64) error {
+	clip, err := wave.clip(start, end)
+	if err != nil {
+		return err
+	}
+	output, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	length := clip.pcm.Size()
+	header := media.WAVHeader(uint32(length))
+	_, err = output.Write(header[:])
+	if err == nil {
+		err = copyReviewBytes(ctx, output, clip.pcm, length, make([]byte, 32<<10))
+	}
+	return errors.Join(err, output.Close())
+}
+
 func checkReviewSamples(path string, want reviewInput) error {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -257,6 +285,21 @@ func checkReviewSamples(path string, want reviewInput) error {
 	if err != nil {
 		return err
 	}
+	return checkReviewPCM(pcm, want)
+}
+
+func checkReviewClip(clip reviewClip, want reviewInput) error {
+	if clip.span.Samples != int64(want.samples) {
+		return fmt.Errorf("clip has %d samples, want %d", clip.span.Samples, want.samples)
+	}
+	pcm := make([]byte, clip.pcm.Size())
+	if _, err := clip.pcm.ReadAt(pcm, 0); err != nil {
+		return err
+	}
+	return checkReviewPCM(pcm, want)
+}
+
+func checkReviewPCM(pcm []byte, want reviewInput) error {
 	if len(pcm)/2 != want.samples {
 		return fmt.Errorf("got %d samples, want %d", len(pcm)/2, want.samples)
 	}

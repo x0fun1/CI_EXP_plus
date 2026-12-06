@@ -18,8 +18,8 @@ func TestMaterialTrashExpiryRetainsYoungerItems(t *testing.T) {
 	lib := NewMaterialService(w)
 	now := time.Date(2026, 11, 25, 12, 14, 0, 502000000, time.UTC)
 	cutoff := now.Add(-7 * 24 * time.Hour)
-	justExpired := cutoff.Add(-time.Millisecond)
-	stillRecent := cutoff.Add(time.Millisecond)
+	justExpired := cutoff.Add(-time.Nanosecond)
+	stillRecent := cutoff.Add(100 * time.Microsecond)
 	content := []byte("managed contents")
 
 	makeFolder := func(name string, deleted bool, at any) string {
@@ -127,9 +127,21 @@ func TestWorkspaceStartupCleansExpiredMaterialTrash(t *testing.T) {
 	if _, err := w.db.Exec(`UPDATE material_folders SET is_deleted=1,deleted_at=datetime('now','-8 days') WHERE id=?`, folder.ID); err != nil {
 		t.Fatal(err)
 	}
+	//lint:ignore SA1012 No Wails frontend is attached to this startup fixture.
 	w.Start(nil)
 	trash, err := lib.ListTrash()
 	if err != nil || len(trash.Folders) != 0 {
 		t.Fatalf("startup did not clean expired trash: %+v, %v", trash, err)
 	}
+}
+
+func TestTrashRecoveryPreservesUntrackedPrefixMatch(t *testing.T) {
+	w := testWorkspace(t, t.TempDir())
+	name := materialDelete + uuid.NewString()
+	const marker = "untracked file created by the user"
+	storageTestWrite(t, w.paths.LibraryDir(), name, marker)
+	if err := NewMaterialService(w).AutoCleanExpiredTrash(); err != nil {
+		t.Fatal(err)
+	}
+	storageTestRead(t, w.paths.LibraryDir(), name, marker)
 }

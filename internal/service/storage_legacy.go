@@ -1,6 +1,7 @@
 package service
 
 import (
+	"ci-trainer/internal/fileio"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -188,7 +189,7 @@ func copySQLFile(ctx context.Context, old *os.Root, name, path string, info os.F
 		return sum, err
 	}
 	digest := sha256.New()
-	n, copyErr := io.CopyBuffer(io.MultiWriter(out, digest), materialReader{ctx: ctx, Reader: in}, buffer)
+	n, copyErr := io.CopyBuffer(io.MultiWriter(out, digest), fileio.Reader{Context: ctx, Source: in}, buffer)
 	if copyErr == nil && n != info.Size() {
 		copyErr = errors.New("复制期间旧版数据库文件大小发生变化")
 	}
@@ -228,7 +229,7 @@ func copyLegacySettings(source, destination string) error {
 		if len(data) > limit {
 			return fmt.Errorf("旧版配置文件 %s 超出大小限制", name)
 		}
-		if err := writeAtomic(filepath.Join(destination, name), data); err != nil {
+		if err := fileio.WriteAtomic(filepath.Join(destination, name), data); err != nil {
 			return err
 		}
 	}

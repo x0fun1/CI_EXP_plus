@@ -28,15 +28,16 @@ type Workspace struct {
 	wails            context.Context
 	cancel           context.CancelFunc
 	files            sync.Mutex
+	libraryUsage     libraryUsage // guarded by files
 	libraryRead      sync.RWMutex
 	libraryMigrating atomic.Bool
-	key              sync.Mutex
-	startup          sync.Mutex
-	trashCleanup     sync.WaitGroup
-	models           *ASRModelManager
-	review           *ReviewService
-	mediaBase        string
-	mediaServer      *http.Server
+
+	startup      sync.Mutex
+	trashCleanup sync.WaitGroup
+	models       *ASRModelManager
+	review       *ReviewService
+	mediaBase    string
+	mediaServer  *http.Server
 }
 
 func OpenWorkspace(root string) (*Workspace, error) {
@@ -154,7 +155,7 @@ func (w *Workspace) Close() {
 	w.cancel()
 	// Startup may still be cleaning the trash or registering its ticker.
 	w.startup.Lock()
-	w.startup.Unlock()
+	defer w.startup.Unlock()
 	w.trashCleanup.Wait()
 	if w.mediaServer != nil {
 		w.mediaServer.Close()
@@ -205,21 +206,4 @@ func changed(result sql.Result, err error, item string) error {
 		return fmt.Errorf("找不到%s", item)
 	}
 	return err
-}
-
-// The temporary file must be on the same volume as its final name.
-func writeAtomic(path string, data []byte) error {
-	file, err := os.CreateTemp(filepath.Dir(path), ".ci-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(file.Name())
-	_, writeErr := file.Write(data)
-	if writeErr == nil {
-		writeErr = file.Sync()
-	}
-	if err := errors.Join(writeErr, file.Close()); err != nil {
-		return err
-	}
-	return os.Rename(file.Name(), path)
 }

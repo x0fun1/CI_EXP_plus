@@ -1,11 +1,17 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
 import { AudioLines, ChevronDown, ChevronRight, Download, FileText, LoaderCircle, Mic, Pause, Play, RotateCcw, Settings2, Sparkles, TriangleAlert } from 'lucide-vue-next'
-import { asrLabel, clock, errorText, mergeSegment, services, startReviewProcessing, type AIFeedback, type ASRModelInfo, type LLMProfile, type PromptTemplate, type ReviewProgress, type Segment, type Session } from '../api'
+import { clock, errorText, mergeSegment, services, startReviewProcessing, type AIFeedback, type ASRModelInfo, type LLMProfile, type PromptTemplate, type ReviewProgress, type Segment, type Session } from '../api'
+import { asrLabel, reviewTrackBounds, reviewTrackKinds, reviewTrackLabel, reviewTrackText, reviewTrackTranscript, type ReviewTrackKind } from '../review_tracks'
+import { useVirtualRows } from '../virtual_rows'
 
 const props = defineProps<{ session: Session; suspended?: boolean }>()
 const emit = defineEmits<{ profiles: []; asrSettings: []; studio: []; practice: [session: Session] }>()
-const segments = ref<Segment[]>([])
+const segments = shallowRef<Segment[]>([])
+const segmentKeys = shallowRef<string[]>([])
+const segmentIndex = new Map<string, number>()
+const expanded = ref(new Set<string>())
+const reviewList = ref<HTMLElement>()
 const profiles = ref<LLMProfile[]>([])
 const templates = ref<PromptTemplate[]>([])
 const profileID = ref('')
@@ -26,7 +32,7 @@ const asrModels = ref<ASRModelInfo[]>([])
 const sourcePlayer = ref<HTMLMediaElement>()
 const targetPlayer = ref<HTMLAudioElement>()
 const position = ref(0)
-const track = ref<{ id: string; kind: 'source' | 'target'; index: number; start: number; end: number }>()
+const track = ref<{ id: string; kind: ReviewTrackKind; index: number; start: number; end: number }>()
 const playing = ref(false)
 const buffering = ref(false)
 let sourceURL = ''
@@ -99,25 +105,49 @@ function canAnalyze(segment: Segment) {
 }
 
 const analyzable = computed(() => segments.value.filter(canAnalyze))
-const reports = computed(() => {
-  const found: Record<string, AIFeedback> = {}
-  for (const segment of segments.value) {
-    if (!segment.aiFeedbackJson) continue
-    try {
-      const report = JSON.parse(segment.aiFeedbackJson) as AIFeedback
-      if (typeof report.score === 'number' && Array.isArray(report.omissions) && Array.isArray(report.mistranslations) && Array.isArray(report.deliverySuggestions)) found[segment.id] = report
-    } catch { /* A corrupt report can be generated again from the transcript. */ }
-  }
-  return found
-})
-
-function upsert(segment: Segment) {
-  if (segment.sessionId === props.session.id) segments.value = mergeSegment(segments.value, segment)
+const reportCache = new WeakMap<Segment, AIFeedback | null>()
+function reportFor(segment: Segment) {
+  if (!segment.aiFeedbackJson) return null
+  if (reportCache.has(segment)) return reportCache.get(segment)!
+  let parsed: AIFeedback | null = null
+  try {
+    const report = JSON.parse(segment.aiFeedbackJson) as AIFeedback
+    if (typeof report?.score === 'number' && Array.isArray(report.omissions) && Array.isArray(report.mistranslations) && Array.isArray(report.deliverySuggestions)) parsed = report
+  } catch { /* A corrupt report can be generated again from the transcript. */ }
+  reportCache.set(segment, parsed)
+  return parsed
 }
 
-function transcript(text: string, segment: Segment) {
-  if (text) return text
-  return segment.asrStatus === 'done' ? '未识别到语音' : asrLabel[segment.asrStatus]
+const { rows: reviewRows, total: reviewHeight } = useVirtualRows(reviewList, () => segmentKeys.value, { size: 250, gap: 16, measure: true })
+const visibleSegments = computed(() => reviewRows.value.map(row => {
+  const segment = segments.value[row.index]
+  return { row, segment, report: reportFor(segment) }
+}))
+
+function toggleReport(id: string, event: Event) {
+  if ((event.currentTarget as HTMLDetailsElement).open) expanded.value.add(id)
+  else expanded.value.delete(id)
+}
+
+function setSegments(data: Segment[]) {
+  segments.value = data
+  segmentIndex.clear()
+  segmentKeys.value = data.map((segment, index) => {
+    segmentIndex.set(segment.id, index)
+    return segment.id
+  })
+}
+
+function upsert(segment: Segment) {
+  if (segment.sessionId !== props.session.id) return
+  const index = segmentIndex.get(segment.id)
+  if (index === undefined || segments.value[index].seqIndex !== segment.seqIndex) {
+    setSegments(mergeSegment(segments.value, segment))
+    return
+  }
+  const next = segments.value.slice()
+  next[index] = segment
+  segments.value = next
 }
 
 function pauseTrack() {
@@ -141,6 +171,12 @@ function playbackTime() {
 function tick() {
   playbackTime()
   if (playing.value) frame = requestAnimationFrame(tick)
+}
+
+function togglePlayback() {
+  if (!track.value) return
+  const index = segmentIndex.get(track.value.id)
+  if (index !== undefined) void playTrack(segments.value[index], track.value.kind)
 }
 
 function waitForMedia(element: HTMLMediaElement, url: string, signal: AbortSignal): Promise<void> {
@@ -167,7 +203,7 @@ function waitForMedia(element: HTMLMediaElement, url: string, signal: AbortSigna
   })
 }
 
-async function playTrack(segment: Segment, kind: 'source' | 'target') {
+async function playTrack(segment: Segment, kind: ReviewTrackKind) {
   const previous = track.value
   if (previous?.id === segment.id && previous.kind === kind && playing.value) { pauseTrack(); return }
   mediaRequest?.abort()
@@ -175,32 +211,36 @@ async function playTrack(segment: Segment, kind: 'source' | 'target') {
   error.value = ''
   const request = new AbortController()
   mediaRequest = request
+  const isCurrent = () => active && mediaRequest === request && !request.signal.aborted
   const element = kind === 'source' ? sourcePlayer.value : targetPlayer.value
   if (!element) return
-  const start = kind === 'source' ? segment.sourceStartMs : 0
-  const end = kind === 'source' ? segment.sourceEndMs : segment.targetDurationMs
+  const [start, end] = reviewTrackBounds(segment, kind)
   const previousPosition = previous?.id === segment.id && previous.kind === kind && position.value < end - start ? position.value : 0
   track.value = { id: segment.id, kind, index: segment.seqIndex, start, end }
   position.value = previousPosition
   buffering.value = true
   try {
     const { SessionService, SegmentService } = services()
-    const url = kind === 'source' ? sourceURL ||= await SessionService.SourceURL(props.session.id) : await SegmentService.RecordingURL(segment.id)
+    let url = kind === 'source' ? sourceURL || await SessionService.SourceURL(props.session.id) : await SegmentService.RecordingURL(segment.id)
+    if (!isCurrent()) return
     try { await waitForMedia(element, url, request.signal) }
     catch (cause) {
-      if (request.signal.aborted || kind !== 'source' || url.includes('/media/preview/')) throw cause
-      sourceURL = await SessionService.CompatibleSource(props.session.id)
-      await waitForMedia(element, sourceURL, request.signal)
+      if (!isCurrent() || kind !== 'source' || url.includes('/media/preview/')) throw cause
+      url = await SessionService.CompatibleSource(props.session.id)
+      if (!isCurrent()) return
+      await waitForMedia(element, url, request.signal)
     }
-    if (request.signal.aborted || !active) return
+    if (!isCurrent()) return
+    // Only the selected track can publish a successfully loaded source URL.
+    if (kind === 'source') sourceURL = url
     if (start / 1000 >= element.duration) throw new Error('该片段的起始时间超出当前素材时长。')
     element.currentTime = Math.min(element.duration, (start + previousPosition) / 1000)
     await element.play()
-    if (request.signal.aborted || !active) return
+    if (!isCurrent()) return
     playing.value = true
     tick()
   } catch (cause) {
-    if (!request.signal.aborted && active) error.value = errorText(cause)
+    if (isCurrent()) error.value = errorText(cause)
   } finally { if (mediaRequest === request) buffering.value = false }
 }
 
@@ -282,7 +322,7 @@ onMounted(async () => {
     const { ConfigService, SegmentService } = services()
     const [data, configs, promptList] = await Promise.all([SegmentService.ListSegments(props.session.id), ConfigService.ListLLMProfiles(), ConfigService.ListPromptTemplates()])
     if (!active) return
-    segments.value = segments.value.reduce(mergeSegment, data)
+    setSegments(segments.value.reduce(mergeSegment, data))
     profiles.value = configs
     templates.value = promptList
     profileID.value = (configs.find(item => item.isDefault) ?? configs[0])?.id ?? ''
@@ -364,7 +404,7 @@ onBeforeUnmount(() => {
 
     <section v-show="track" class="surface mb-5 overflow-hidden" aria-label="正在回听">
       <div class="flex flex-wrap items-center gap-3 px-4 py-3">
-        <button type="button" class="icon-btn" :aria-label="playing ? '暂停回听' : '继续回听'" :disabled="buffering" @click="track && segments.find(item => item.id === track!.id) && playTrack(segments.find(item => item.id === track!.id)!, track.kind)">
+        <button type="button" class="icon-btn" :aria-label="playing ? '暂停回听' : '继续回听'" :disabled="buffering" @click="togglePlayback">
           <LoaderCircle v-if="buffering" :size="19" class="animate-spin" /><Pause v-else-if="playing" :size="19" /><Play v-else :size="19" />
         </button>
         <span class="font-medium">片段 {{ track?.index }} · {{ track?.kind === 'source' ? '原文' : '译文' }}</span>
@@ -378,36 +418,41 @@ onBeforeUnmount(() => {
 
     <div v-if="loading" class="surface quiet flex min-h-32 items-center justify-center gap-2"><LoaderCircle :size="18" class="animate-spin" />正在读取复盘片段</div>
     <div v-else-if="!segments.length" class="surface flex flex-col items-start gap-4 p-7"><p class="muted">本场练习还没有录音片段。</p><button class="btn-primary" type="button" @click="emit('studio')"><Mic :size="16" />返回练习室</button></div>
-    <div v-else class="grid gap-4">
-      <article v-for="segment in segments" :key="segment.id" class="surface min-w-0 overflow-hidden">
+    <div v-else ref="reviewList" class="relative [overflow-anchor:none]" role="list" aria-label="复盘片段" :style="{ height: `${reviewHeight}px` }">
+      <article v-for="{ row, segment, report } in visibleSegments" :key="row.key" class="surface absolute inset-x-0 min-w-0 overflow-hidden"
+        role="listitem" :style="{ top: `${row.top}px` }" :data-virtual-row="row.key" :aria-posinset="row.index + 1" :aria-setsize="segments.length">
         <header class="divider flex flex-wrap items-center justify-between gap-2 border-b px-4 py-3.5 sm:px-5">
           <div class="flex items-center gap-2.5"><h2 class="font-semibold">片段 <span class="number">{{ String(segment.seqIndex).padStart(2, '0') }}</span></h2><span class="pill" :class="segment.asrStatus === 'done' ? 'pill-green' : segment.asrStatus === 'failed' ? 'pill-rose' : 'pill-indigo'">{{ asrLabel[segment.asrStatus] }}</span></div>
           <button v-if="canAnalyze(segment) && profileID && templateID" type="button" class="btn-ghost" :disabled="!!busy || !!batch || processing || suspended" @click="analyze(segment)">
-            <LoaderCircle v-if="busy === segment.id" :size="15" class="animate-spin" /><RotateCcw v-else-if="reports[segment.id]" :size="15" /><Sparkles v-else :size="15" />{{ busy === segment.id ? '诊断中…' : reports[segment.id] ? '重新诊断' : '诊断本段' }}
+            <LoaderCircle v-if="busy === segment.id" :size="15" class="animate-spin" /><RotateCcw v-else-if="report" :size="15" /><Sparkles v-else :size="15" />{{ busy === segment.id ? '诊断中…' : report ? '重新诊断' : '诊断本段' }}
           </button>
         </header>
-        <button type="button" class="track divider border-b" :aria-label="`回听片段 ${segment.seqIndex} 原文`" :data-current="track?.id === segment.id && track.kind === 'source'" @click="playTrack(segment, 'source')">
-          <span class="flex items-center gap-2.5"><span class="track-icon"><Pause v-if="playing && track?.id === segment.id && track.kind === 'source'" :size="15" /><Play v-else :size="15" /></span><span><span class="flex items-center gap-1.5 font-semibold"><AudioLines :size="13" />原文</span><span class="number quiet mt-1 block text-[11px]">{{ clock(segment.sourceStartMs, true) }} – {{ clock(segment.sourceEndMs, true) }}</span></span></span>
-          <span class="min-w-0 whitespace-pre-wrap break-words leading-relaxed" :class="segment.sourceText ? '' : 'quiet'">{{ transcript(segment.sourceText, segment) }}</span>
-        </button>
-        <button type="button" class="track" :aria-label="`回听片段 ${segment.seqIndex} 译文`" :disabled="!segment.targetAudioPath" :data-current="track?.id === segment.id && track.kind === 'target'" @click="playTrack(segment, 'target')">
-          <span class="flex items-center gap-2.5"><span class="track-icon"><Pause v-if="playing && track?.id === segment.id && track.kind === 'target'" :size="15" /><Play v-else :size="15" /></span><span><span class="flex items-center gap-1.5 font-semibold"><Mic :size="13" />译文</span><span class="number quiet mt-1 block text-[11px]">{{ clock(segment.targetDurationMs, true) }}</span></span></span>
-          <span class="min-w-0 whitespace-pre-wrap break-words leading-relaxed" :class="segment.targetText ? '' : 'quiet'">{{ transcript(segment.targetText, segment) }}</span>
+        <button v-for="kind in reviewTrackKinds" :key="kind" type="button" class="track" :class="kind === 'source' ? 'divider border-b' : ''"
+          :aria-label="`回听片段 ${segment.seqIndex} ${reviewTrackLabel[kind]}`" :disabled="kind === 'target' && !segment.targetAudioPath"
+          :data-current="track?.id === segment.id && track.kind === kind" @click="playTrack(segment, kind)">
+          <span class="flex items-center gap-2.5">
+            <span class="track-icon"><Pause v-if="playing && track?.id === segment.id && track.kind === kind" :size="15" /><Play v-else :size="15" /></span>
+            <span>
+              <span class="flex items-center gap-1.5 font-semibold"><AudioLines v-if="kind === 'source'" :size="13" /><Mic v-else :size="13" />{{ reviewTrackLabel[kind] }}</span>
+              <span class="number quiet mt-1 block text-[11px]">{{ kind === 'source' ? `${clock(segment.sourceStartMs, true)} – ${clock(segment.sourceEndMs, true)}` : clock(segment.targetDurationMs, true) }}</span>
+            </span>
+          </span>
+          <span class="min-w-0 whitespace-pre-wrap break-words leading-relaxed" :class="reviewTrackText(segment, kind) ? '' : 'quiet'">{{ reviewTrackTranscript(segment, kind) }}</span>
         </button>
         <p v-if="analysisErrors[segment.id]" class="notice-error mx-4 my-3 sm:mx-5" role="alert"><TriangleAlert :size="16" class="mt-0.5 shrink-0" />{{ analysisErrors[segment.id] }}</p>
-        <details v-if="reports[segment.id]" class="report divider border-t bg-[rgb(var(--subtle))]">
+        <details v-if="report" class="report divider border-t bg-[rgb(var(--subtle))]" :open="expanded.has(segment.id)" @toggle="toggleReport(segment.id, $event)">
           <summary class="flex cursor-pointer list-none flex-wrap items-center gap-2 px-4 py-3 sm:px-5">
-            <Sparkles :size="16" class="accent" /><span class="mr-1 font-semibold">AI 诊断</span><span class="pill pill-indigo number">{{ reports[segment.id].score }}/100</span><span class="pill pill-amber">漏译 {{ reports[segment.id].omissions.length }}</span><span class="pill pill-rose">错译 {{ reports[segment.id].mistranslations.length }}</span><span class="pill pill-green">表达 {{ reports[segment.id].deliverySuggestions.length }}</span><ChevronDown :size="16" class="chevron quiet ml-auto" />
+            <Sparkles :size="16" class="accent" /><span class="mr-1 font-semibold">AI 诊断</span><span class="pill pill-indigo number">{{ report.score }}/100</span><span class="pill pill-amber">漏译 {{ report.omissions.length }}</span><span class="pill pill-rose">错译 {{ report.mistranslations.length }}</span><span class="pill pill-green">表达 {{ report.deliverySuggestions.length }}</span><ChevronDown :size="16" class="chevron quiet ml-auto" />
           </summary>
-          <div class="grid gap-4 px-4 pb-5 sm:px-5">
-            <template v-for="group in [{ title: '漏译', items: reports[segment.id].omissions, tone: 'pill-amber' }, { title: '错译与偏差', items: reports[segment.id].mistranslations, tone: 'pill-rose' }]" :key="group.title">
+          <div v-if="expanded.has(segment.id)" class="grid gap-4 px-4 pb-5 sm:px-5">
+            <template v-for="group in [{ title: '漏译', items: report.omissions, tone: 'pill-amber' }, { title: '错译与偏差', items: report.mistranslations, tone: 'pill-rose' }]" :key="group.title">
               <section v-if="group.items.length" class="rounded-xl bg-[rgb(var(--surface))] p-4">
                 <h3 class="pill mb-2.5" :class="group.tone">{{ group.title }}</h3>
                 <ul class="grid gap-2.5"><li v-for="(issue, index) in group.items" :key="index" class="divider break-words border-b pb-2.5 leading-relaxed last:border-none last:pb-0"><p v-if="issue.sourceSnippet" class="muted text-xs">原文 · {{ issue.sourceSnippet }}</p><p v-if="issue.targetSnippet" class="muted text-xs">译文 · {{ issue.targetSnippet }}</p><p class="mt-1 whitespace-pre-wrap">{{ issue.explanation }}</p></li></ul>
               </section>
             </template>
-            <section v-if="reports[segment.id].deliverySuggestions.length" class="rounded-xl bg-[rgb(var(--surface))] p-4"><h3 class="pill pill-green mb-2.5">表达与流畅度</h3><ul class="list-disc space-y-1.5 break-words pl-5 leading-relaxed"><li v-for="(item, index) in reports[segment.id].deliverySuggestions" :key="index">{{ item }}</li></ul></section>
-            <section class="rounded-xl bg-[rgb(var(--surface))] p-4"><h3 class="pill pill-green mb-2.5">参考译文</h3><p class="whitespace-pre-wrap break-words leading-relaxed">{{ reports[segment.id].referenceTranslation }}</p></section>
+            <section v-if="report.deliverySuggestions.length" class="rounded-xl bg-[rgb(var(--surface))] p-4"><h3 class="pill pill-green mb-2.5">表达与流畅度</h3><ul class="list-disc space-y-1.5 break-words pl-5 leading-relaxed"><li v-for="(item, index) in report.deliverySuggestions" :key="index">{{ item }}</li></ul></section>
+            <section class="rounded-xl bg-[rgb(var(--surface))] p-4"><h3 class="pill pill-green mb-2.5">参考译文</h3><p class="whitespace-pre-wrap break-words leading-relaxed">{{ report.referenceTranslation }}</p></section>
           </div>
         </details>
       </article>

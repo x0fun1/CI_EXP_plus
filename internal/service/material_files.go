@@ -1,6 +1,7 @@
 package service
 
 import (
+	"ci-trainer/internal/fileio"
 	"context"
 	"database/sql"
 	"errors"
@@ -56,6 +57,12 @@ func (s *MaterialService) ImportMaterial(path, folderID string) (model.Material,
 	stagedName := materialImport + storedName
 	stagedPath := filepath.Join(files.Name(), stagedName)
 	defer files.Remove(stagedName)
+	committed := false
+	defer func() {
+		if !committed {
+			s.w.libraryUsage.invalidate()
+		}
+	}()
 	size, err := copyMaterial(s.w.ctx, path, files, stagedName)
 	if err != nil {
 		return model.Material{}, fmt.Errorf("复制素材: %w", err)
@@ -75,19 +82,9 @@ func (s *MaterialService) ImportMaterial(path, folderID string) (model.Material,
 	if err := s.commitMaterialImport(files, stagedName, storedName, item); err != nil {
 		return model.Material{}, err
 	}
+	committed = true
+	s.w.libraryUsage.adjust(s.w.paths.LibraryDir(), size)
 	return item, nil
-}
-
-type materialReader struct {
-	ctx context.Context
-	io.Reader
-}
-
-func (r materialReader) Read(p []byte) (int, error) {
-	if err := r.ctx.Err(); err != nil {
-		return 0, err
-	}
-	return r.Reader.Read(p)
 }
 
 func copyMaterial(ctx context.Context, path string, files *os.Root, stagedName string) (int64, error) {
@@ -104,7 +101,7 @@ func copyMaterial(ctx context.Context, path string, files *os.Root, stagedName s
 	if err != nil {
 		return 0, err
 	}
-	size, err := io.Copy(staged, materialReader{ctx: ctx, Reader: original})
+	size, err := io.Copy(staged, fileio.Reader{Context: ctx, Source: original})
 	if err == nil {
 		err = staged.Sync()
 	}
@@ -201,31 +198,70 @@ func (s *MaterialService) AutoCleanExpiredTrash() error {
 }
 
 func (s *MaterialService) autoCleanExpiredTrash(now time.Time) error {
-	cutoff := now.Add(-trashRetention).UTC().Format(time.RFC3339Nano)
-	expired := `is_deleted=1 AND ` + materialDeletedDay("deleted_at") + ` <= julianday(?)`
+	cutoff := now.Add(-trashRetention)
 	var removed int64
 	committed, err := s.purgeMaterials(func(ctx context.Context, tx *sql.Tx) ([]purgedMaterial, error) {
-		items, err := deleteMaterialRows(ctx, tx, expired, cutoff)
-		if err != nil {
+		var items []purgedMaterial
+		if err := forExpiredTrash(ctx, tx, "materials", cutoff, func(where string, ids []any) error {
+			batch, err := deleteMaterialRows(ctx, tx, where, ids...)
+			items = append(items, batch...)
+			return err
+		}); err != nil {
 			return nil, err
 		}
-		// A material has its own retention period even if its former folder expires first.
-		if _, err := tx.ExecContext(ctx, `UPDATE materials SET folder_id='',deleted_with_folder=0 WHERE folder_id IN
-			(SELECT id FROM material_folders WHERE `+expired+`)`, cutoff); err != nil {
-			return nil, err
-		}
-		result, err := tx.ExecContext(ctx, `DELETE FROM material_folders WHERE `+expired, cutoff)
-		if err != nil {
-			return nil, err
-		}
-		folders, err := result.RowsAffected()
-		removed = int64(len(items)) + folders
+		removed = int64(len(items))
+		err := forExpiredTrash(ctx, tx, "material_folders", cutoff, func(where string, ids []any) error {
+			// A material has its own retention period even if its former folder expires first.
+			if _, err := tx.ExecContext(ctx, `UPDATE materials SET folder_id='',deleted_with_folder=0 WHERE folder_id IN
+				(SELECT id FROM material_folders WHERE `+where+`)`, ids...); err != nil {
+				return err
+			}
+			result, err := tx.ExecContext(ctx, `DELETE FROM material_folders WHERE `+where, ids...)
+			if err != nil {
+				return err
+			}
+			folders, err := result.RowsAffected()
+			removed += folders
+			return err
+		})
 		return items, err
 	})
 	if committed && removed > 0 {
 		s.w.emit("materials:trash-cleaned", removed)
 	}
 	return err
+}
+
+func forExpiredTrash(ctx context.Context, tx *sql.Tx, table string, cutoff time.Time, apply func(string, []any) error) error {
+	rows, err := tx.QueryContext(ctx, `SELECT id,deleted_at FROM `+table+` WHERE is_deleted=1 AND deleted_at IS NOT NULL`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var ids []any
+	for rows.Next() {
+		var id string
+		var stamp any
+		if err := rows.Scan(&id, &stamp); err != nil {
+			return err
+		}
+		// The DATETIME driver decodes current and legacy timestamps without
+		// SQLite's millisecond date rounding. Unknown values remain recoverable.
+		if at, ok := stamp.(time.Time); ok && !at.After(cutoff) {
+			ids = append(ids, id)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for len(ids) > 0 {
+		n := min(len(ids), 256)
+		if err := apply(`id IN (`+strings.Repeat("?,", n-1)+`?)`, ids[:n]); err != nil {
+			return err
+		}
+		ids = ids[n:]
+	}
+	return nil
 }
 
 type purgedMaterial struct{ id, path string }
@@ -267,7 +303,7 @@ func (s *MaterialService) purgeMaterials(removeRows func(context.Context, *sql.T
 	// Reconcile even if a rename or the transaction failed midway through a batch.
 	finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 	defer cancel()
-	return err == nil, errors.Join(err, s.reconcileMaterialDeletes(finishCtx, files, staged))
+	return err == nil, errors.Join(err, s.reconcileMaterialDeletes(finishCtx, files, staged, true))
 }
 
 func (s *MaterialService) stageMaterialDeletes(ctx context.Context, files *os.Root, removeRows func(context.Context, *sql.Tx) ([]purgedMaterial, error)) ([]string, error) {
@@ -306,7 +342,13 @@ func (s *MaterialService) stageMaterialDeletes(ctx context.Context, files *os.Ro
 		if stillUsed {
 			continue
 		}
-		pending := materialDelete + item.id
+		pending := materialDelete + item.id + "-" + uuid.NewString()
+		if _, err := files.Lstat(pending); !errors.Is(err, os.ErrNotExist) {
+			if err == nil {
+				err = os.ErrExist
+			}
+			return staged, fmt.Errorf("待删除素材的暂存路径: %w", err)
+		}
 		if err := files.Rename(name, pending); err != nil {
 			return staged, fmt.Errorf("无法移除素材文件 %s: %w", name, err)
 		}
@@ -321,7 +363,7 @@ func materialFileInfo(files *os.Root, name string) (os.FileInfo, error) {
 		if err != nil {
 			return nil, err
 		}
-		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		if info.Mode().Type() != os.ModeDir {
 			return nil, errors.New("素材路径包含无效的子目录")
 		}
 	}
@@ -339,14 +381,29 @@ func (s *MaterialService) recoverMaterialDeletes(ctx context.Context, files *os.
 	}
 	var staged []string
 	for _, name := range entries {
-		if id, ok := strings.CutPrefix(name, materialDelete); ok && validID(id) {
+		if pendingMaterialID(name) != "" {
 			staged = append(staged, name)
 		}
 	}
-	return s.reconcileMaterialDeletes(ctx, files, staged)
+	return s.reconcileMaterialDeletes(ctx, files, staged, false)
 }
 
-func (s *MaterialService) reconcileMaterialDeletes(ctx context.Context, files *os.Root, staged []string) error {
+func pendingMaterialID(name string) string {
+	parts, ok := strings.CutPrefix(name, materialDelete)
+	if !ok {
+		return ""
+	}
+	const uuidLen = 36
+	if validID(parts) {
+		return parts // Stage names used by earlier releases.
+	}
+	if len(parts) == 2*uuidLen+1 && parts[uuidLen] == '-' && validID(parts[:uuidLen]) && validID(parts[uuidLen+1:]) {
+		return parts[:uuidLen]
+	}
+	return ""
+}
+
+func (s *MaterialService) reconcileMaterialDeletes(ctx context.Context, files *os.Root, staged []string, owned bool) error {
 	if len(staged) == 0 {
 		return nil
 	}
@@ -357,14 +414,25 @@ func (s *MaterialService) reconcileMaterialDeletes(ctx context.Context, files *o
 	defer tx.Rollback()
 	var recoveryErr error
 	for _, pending := range staged {
-		if err := reconcileMaterialDelete(ctx, tx, files, pending); err != nil {
+		if err := s.reconcileMaterialDelete(ctx, tx, files, pending, owned); err != nil {
 			recoveryErr = errors.Join(recoveryErr, fmt.Errorf("清理待删除素材 %s: %w", pending, err))
 		}
 	}
 	return errors.Join(recoveryErr, tx.Commit())
 }
 
-func reconcileMaterialDelete(ctx context.Context, tx *sql.Tx, files *os.Root, pending string) error {
+func (s *MaterialService) reconcileMaterialDelete(ctx context.Context, tx *sql.Tx, files *os.Root, pending string, owned bool) error {
+	var path string
+	var size int64
+	err := tx.QueryRowContext(ctx, `SELECT stored_path,size_bytes FROM materials WHERE id=?`, pendingMaterialID(pending)).Scan(&path, &size)
+	missingRow := errors.Is(err, sql.ErrNoRows)
+	if missingRow && !owned {
+		// A name alone does not prove an untracked file was ever staged by us.
+		return nil
+	}
+	if err != nil && !missingRow {
+		return err
+	}
 	info, err := files.Lstat(pending)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -373,22 +441,32 @@ func reconcileMaterialDelete(ctx context.Context, tx *sql.Tx, files *os.Root, pe
 		return err
 	}
 	if !info.Mode().IsRegular() {
+		if !owned {
+			return nil
+		}
 		return errors.New("预留的素材文件不是普通文件")
 	}
-	id := strings.TrimPrefix(pending, materialDelete)
-	var path string
-	err = tx.QueryRowContext(ctx, `SELECT stored_path FROM materials WHERE id=?`, id).Scan(&path)
-	if errors.Is(err, sql.ErrNoRows) {
-		return files.Remove(pending)
-	}
-	if err != nil {
-		return err
+	if missingRow {
+		if err := files.Remove(pending); err != nil {
+			return err
+		}
+		s.w.libraryUsage.adjust(s.w.paths.LibraryDir(), -info.Size())
+		return nil
 	}
 	name := managedMaterialName(path)
 	if name == "" {
+		if !owned {
+			return nil
+		}
 		return errors.New("无法将素材恢复到本机素材目录")
 	}
+	if !owned && (size <= 0 || size != info.Size()) {
+		return nil
+	}
 	if _, err := materialFileInfo(files, name); !errors.Is(err, os.ErrNotExist) {
+		if !owned && err == nil {
+			return nil
+		}
 		if err != nil {
 			return err
 		}

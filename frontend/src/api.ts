@@ -153,7 +153,6 @@ interface Services {
     CreateSession(path: string): Promise<Session>
     CreateSessionFromMaterial(materialID: string): Promise<Session>
     RestartPractice(sessionID: string): Promise<Session>
-    GetSession(id: string): Promise<Session>
     ListSessions(): Promise<SessionSummary[]>
     DeleteSession(id: string): Promise<void>
     FinishSession(id: string): Promise<Session>
@@ -177,7 +176,6 @@ interface Services {
     PermanentDeleteMaterial(id: string): Promise<void>
     PermanentDeleteFolder(id: string): Promise<void>
     EmptyTrash(): Promise<void>
-    AutoCleanExpiredTrash(): Promise<void>
   }
   StorageService: {
     GetStorageInfo(): Promise<StorageInfo>
@@ -212,7 +210,6 @@ interface Services {
     SaveLLMProfile(profile: LLMProfile): Promise<LLMProfile>
     DeleteLLMProfile(id: string): Promise<void>
     ListPromptTemplates(): Promise<PromptTemplate[]>
-    GetPromptTemplate(id: string): Promise<PromptTemplate>
     SavePromptTemplate(template: PromptTemplate): Promise<PromptTemplate>
     DeletePromptTemplate(id: string): Promise<void>
   }
@@ -237,7 +234,6 @@ declare global {
       OnFileDropOff(): void
       WindowSetDarkTheme(): void
       WindowSetLightTheme(): void
-      BrowserOpenURL(url: string): void
     }
   }
 }
@@ -265,10 +261,6 @@ export const sessionLabel: Record<SessionStatus, string> = {
   draft: '待开始', practicing: '练习中', completed: '已完成',
 }
 
-export const asrLabel: Record<ASRState, string> = {
-  pending: '待识别', processing: '识别中', done: '已识别', failed: '识别失败',
-}
-
 export const protocolLabel: Record<Protocol, string> = {
   openai: 'OpenAI 兼容', openai_responses: 'OpenAI Responses',
   anthropic: 'Anthropic', gemini: 'Google Gemini', ollama: 'Ollama',
@@ -276,6 +268,15 @@ export const protocolLabel: Record<Protocol, string> = {
 
 export function errorText(error: unknown) {
   return error instanceof Error ? error.message : String(error)
+}
+
+const byteUnits = ['B', 'KB', 'MB', 'GB', 'TB']
+const byteFormat = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 1 })
+
+export function formatBytes(bytes: number, groupSmall = false): string {
+  if (bytes < 1024) return `${groupSmall ? byteFormat.format(bytes) : Math.max(0, bytes)} B`
+  const unit = Math.min(byteUnits.length - 1, Math.floor(Math.log(bytes) / Math.log(1024)))
+  return `${byteFormat.format(bytes / 1024 ** unit)} ${byteUnits[unit]}`
 }
 
 export function clock(ms: number, fractions = false) {
