@@ -46,7 +46,7 @@ $env:Path = "$(go env GOPATH)\bin;$env:Path"
 
 在 macOS 上安装 Xcode Command Line Tools、Go、Node.js 和 Wails CLI 后，可运行 `bash scripts/build-macos.sh build/release`，生成通用架构的 `.app`、便携 ZIP 和带 Applications 快捷方式的 DMG。首次录音时需要允许麦克风访问。
 
-在 [Actions → Build desktop packages](https://github.com/x0fun1/CI_EXP_plus/actions/workflows/build-release.yml) 手动触发，可下载 Windows 和 macOS 构建产物。推送 `v*` 标签时，两端构建都成功后将自动发布四个文件：
+在 [Actions → Build desktop packages](https://github.com/x0fun1/CI_EXP_plus/actions/workflows/build-release.yml) 手动运行，或推送 `v*` 版本标签。Windows 和 macOS 构建都成功后，工作流会自动发布 GitHub Release。手动从 `main` 运行时会按运行编号创建标签（例如 `build-3`）；标签触发的构建沿用该版本标签。每次发布包含四个文件：
 
 - `CI_EXP_plus-windows-amd64-portable.zip`
 - `CI_EXP_plus-windows-amd64-installer.exe`
