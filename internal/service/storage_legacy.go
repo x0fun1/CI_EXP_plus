@@ -4,6 +4,7 @@ import (
 	"ci-trainer/internal/fileio"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -36,6 +37,9 @@ func importLegacyWorkspace(ctx context.Context, paths *config.Paths, legacyRoot 
 			err = fmt.Errorf("导入旧版数据失败，旧数据仍在 %s: %w", legacyRoot, err)
 		}
 	}()
+	if err := os.MkdirAll(paths.AppRoot, 0700); err != nil {
+		return fmt.Errorf("创建应用数据根目录: %w", err)
+	}
 	if err := checkEmptyPortableData(paths.DataDir); err != nil {
 		return err
 	}
@@ -47,7 +51,7 @@ func importLegacyWorkspace(ctx context.Context, paths *config.Paths, legacyRoot 
 	if err := snapshotLegacyDB(ctx, legacyDB, filepath.Join(stage, "data.db")); err != nil {
 		return err
 	}
-	for _, name := range []string{"sessions", "models"} {
+	for _, name := range []string{"sessions", "models", "bin", "backups"} {
 		from := filepath.Join(legacyRoot, name)
 		if _, err := os.Lstat(from); errors.Is(err, os.ErrNotExist) {
 			continue
@@ -64,23 +68,25 @@ func importLegacyWorkspace(ctx context.Context, paths *config.Paths, legacyRoot 
 		return err
 	}
 	var libraryCopy *verifiedTreeCopy
-	from := filepath.Join(legacyRoot, "materials")
-	if _, readErr := os.Lstat(from); readErr == nil {
-		libraryCopy, err = copyVerifiedTree(ctx, from, paths.DefaultLibraryDir)
-		if err != nil {
-			return err
-		}
-		defer func() {
+	from := legacyLibrarySource(legacyRoot, paths)
+	if from != "" {
+		if _, readErr := os.Lstat(from); readErr == nil {
+			libraryCopy, err = copyVerifiedTree(ctx, from, paths.DefaultLibraryDir)
 			if err != nil {
-				err = errors.Join(err, libraryCopy.rollback())
+				return err
 			}
-			libraryCopy.close()
-		}()
-		if err := libraryCopy.validate(ctx); err != nil {
-			return err
+			defer func() {
+				if err != nil {
+					err = errors.Join(err, libraryCopy.rollback())
+				}
+				libraryCopy.close()
+			}()
+			if err := libraryCopy.validate(ctx); err != nil {
+				return err
+			}
+		} else if !errors.Is(readErr, os.ErrNotExist) {
+			return readErr
 		}
-	} else if !errors.Is(readErr, os.ErrNotExist) {
-		return readErr
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -200,13 +206,34 @@ func copySQLFile(ctx context.Context, old *os.Root, name, path string, info os.F
 	return sum, errors.Join(copyErr, out.Close())
 }
 
+func legacyLibrarySource(legacyRoot string, paths *config.Paths) string {
+	if paths.LegacyLibraryDir == "" {
+		return filepath.Join(legacyRoot, "materials")
+	}
+	var previous struct {
+		LibraryPath string `json:"library_path"`
+	}
+	data, err := os.ReadFile(filepath.Join(legacyRoot, "config.json"))
+	if err == nil {
+		if err := json.Unmarshal(data, &previous); err != nil {
+			return paths.LegacyLibraryDir
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return paths.LegacyLibraryDir
+	}
+	if previous.LibraryPath != "" && !config.SameDirectory(previous.LibraryPath, paths.LegacyLibraryDir) {
+		return ""
+	}
+	return paths.LegacyLibraryDir
+}
+
 func copyLegacySettings(source, destination string) error {
 	old, err := os.OpenRoot(source)
 	if err != nil {
 		return err
 	}
 	defer old.Close()
-	for _, name := range []string{"settings.json", "asr-models.json", "credentials.key"} {
+	for _, name := range []string{"config.json", "settings.json", "asr-models.json", "credentials.key", "material-library-preferences.json"} {
 		info, err := old.Lstat(name)
 		if errors.Is(err, os.ErrNotExist) {
 			continue

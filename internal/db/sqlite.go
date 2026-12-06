@@ -62,7 +62,7 @@ CREATE TABLE IF NOT EXISTS prompt_templates (
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );`
 
-const schemaVersion = 6
+const schemaVersion = 7
 
 func Open(ctx context.Context, path string) (*sql.DB, error) {
 	abs, err := filepath.Abs(path)
@@ -84,6 +84,10 @@ func Open(ctx context.Context, path string) (*sql.DB, error) {
 	}
 	conn.SetMaxOpenConns(8)
 	conn.SetMaxIdleConns(8)
+	if err := backupBeforeMigration(ctx, conn, abs); err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("升级前备份 SQLite: %w", err)
+	}
 	if err := migrate(ctx, conn); err != nil {
 		conn.Close()
 		return nil, fmt.Errorf("初始化 SQLite: %w", err)
@@ -148,7 +152,41 @@ PRAGMA user_version=6;`); err != nil {
 			return fmt.Errorf("升级素材库目录索引: %w", err)
 		}
 	}
+	if version < 7 {
+		columns, err := tableColumns(ctx, tx, "material_folders")
+		if err != nil {
+			return fmt.Errorf("读取素材文件夹表结构: %w", err)
+		}
+		if !columns["parent_id"] {
+			if _, err := tx.ExecContext(ctx, `ALTER TABLE material_folders ADD COLUMN parent_id TEXT NOT NULL DEFAULT ''`); err != nil {
+				return fmt.Errorf("升级素材文件夹层级: %w", err)
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `
+CREATE INDEX IF NOT EXISTS idx_material_folders_parent_order
+ON material_folders(parent_id, is_deleted, name COLLATE NOCASE, id);
+PRAGMA user_version=7;`); err != nil {
+			return fmt.Errorf("升级素材文件夹排序: %w", err)
+		}
+	}
 	return tx.Commit()
+}
+
+func tableColumns(ctx context.Context, tx *sql.Tx, table string) (map[string]bool, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT lower(name) FROM pragma_table_info(?)`, table)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	columns := make(map[string]bool)
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		columns[name] = true
+	}
+	return columns, rows.Err()
 }
 
 func migratePracticePresets(ctx context.Context, tx *sql.Tx) error {

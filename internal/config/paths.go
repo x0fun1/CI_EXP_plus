@@ -25,6 +25,8 @@ type Paths struct {
 	AppRoot           string
 	DataDir           string
 	DefaultLibraryDir string
+	LegacyDataDir     string
+	LegacyLibraryDir  string
 	mu                sync.RWMutex
 	settings          settings
 }
@@ -43,7 +45,86 @@ func FromExecutable(executable, dataOverride string) (*Paths, error) {
 		return nil, errors.New("无法定位应用程序目录")
 	}
 	root := executableDirectory(executable)
+	if runtime.GOOS == "darwin" && isMacAppExecutable(executable) {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return nil, fmt.Errorf("定位 macOS 用户数据目录: %w", err)
+		}
+		return macBundlePaths(executable, home, macInstallUsesApplicationSupport), nil
+	}
 	return &Paths{AppRoot: root, DataDir: filepath.Join(root, "data"), DefaultLibraryDir: filepath.Join(root, "library")}, nil
+}
+
+func macBundlePaths(executable, home string, requiresSupport func(string) bool) *Paths {
+	root := executableDirectory(executable)
+	supportRoot := filepath.Join(home, "Library", "Application Support", "CI_EXP_plus")
+	portableData := filepath.Join(root, "data")
+	supportData := filepath.Join(supportRoot, "data")
+	// Once Application Support owns a database, keep it authoritative even if
+	// an older portable database is still next to the app bundle. When Support
+	// has only partial state and a portable store exists, keep the established
+	// portable fallback so initialization does not merge two independent stores.
+	supportHasDatabase := hasEntry(supportData, "data.db")
+	if !requiresSupport(root) && (!hasAppData(supportData) || (hasAppData(portableData) && !supportHasDatabase)) {
+		return &Paths{AppRoot: root, DataDir: portableData, DefaultLibraryDir: filepath.Join(root, "library")}
+	}
+	return &Paths{
+		AppRoot: supportRoot, DataDir: supportData,
+		DefaultLibraryDir: filepath.Join(supportRoot, "library"),
+		LegacyDataDir:     portableData, LegacyLibraryDir: filepath.Join(root, "library"),
+	}
+}
+
+func isMacAppExecutable(executable string) bool {
+	dir := filepath.Dir(executable)
+	contents := filepath.Dir(dir)
+	bundle := filepath.Dir(contents)
+	return filepath.Base(dir) == "MacOS" && filepath.Base(contents) == "Contents" && strings.EqualFold(filepath.Ext(bundle), ".app")
+}
+
+func macInstallUsesApplicationSupport(root string) bool {
+	for _, systemRoot := range []string{string(filepath.Separator) + "Applications", filepath.Join(string(filepath.Separator), "System", "Applications")} {
+		if Within(systemRoot, root) {
+			return true
+		}
+	}
+	probe, err := os.CreateTemp(root, ".ci-write-check-*")
+	if err != nil {
+		return true
+	}
+	name := probe.Name()
+	if err := probe.Close(); err != nil {
+		_ = os.Remove(name)
+		return true
+	}
+	if err := os.Remove(name); err != nil {
+		return true
+	}
+	return false
+}
+
+func hasEntry(directory, name string) bool {
+	_, err := os.Lstat(filepath.Join(directory, name))
+	// An unreadable or malformed existing path is still a reason to avoid
+	// silently switching to a different store.
+	return !errors.Is(err, os.ErrNotExist)
+}
+
+func hasAppData(dataDir string) bool {
+	// Treat every user-owned state directory and standalone setting as data.
+	// In particular, settings, installed tools, and database snapshots can
+	// outlive data.db after a partial upgrade and must keep the existing root
+	// selected when a writable app bundle moves between locations.
+	for _, name := range []string{
+		"data.db", "config.json", "settings.json", "asr-models.json",
+		"credentials.key", "material-library-preferences.json",
+		"sessions", "models", "bin", "backups",
+	} {
+		if hasEntry(dataDir, name) {
+			return true
+		}
+	}
+	return false
 }
 
 func executableDirectory(executable string) string {
@@ -86,12 +167,21 @@ func (p *Paths) Initialize() error {
 		}
 	}
 	library := p.DefaultLibraryDir
+	redirectedLegacyDefault := false
 	if current.LibraryPath != "" {
 		if !filepath.IsAbs(current.LibraryPath) {
 			return errors.New("配置中的素材库位置必须是绝对路径")
 		}
 		current.LibraryPath = filepath.Clean(current.LibraryPath)
-		library = current.LibraryPath
+		if p.LegacyLibraryDir != "" && SameDirectory(current.LibraryPath, p.LegacyLibraryDir) {
+			// Older portable releases could persist the old default as an
+			// absolute path. The verified migration copied that library into the
+			// new default location, so keep the setting relocatable from here on.
+			current.LibraryPath = ""
+			redirectedLegacyDefault = true
+		} else {
+			library = current.LibraryPath
+		}
 	}
 	if err := os.MkdirAll(library, 0700); err != nil {
 		return fmt.Errorf("无法创建素材库 %s: %w", library, err)
@@ -99,7 +189,7 @@ func (p *Paths) Initialize() error {
 	if err := p.checkLibrary(library); err != nil {
 		return err
 	}
-	if first {
+	if first || redirectedLegacyDefault {
 		return p.saveLocked(current)
 	}
 	p.settings = current

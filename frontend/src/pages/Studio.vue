@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { AudioLines, Check, ChevronRight, Flag, FolderOpen, LoaderCircle, Mic, Pause, Play, RotateCcw, Square, TriangleAlert, Volume2, X } from 'lucide-vue-next'
+import { AudioLines, Check, ChevronRight, Flag, FolderOpen, LoaderCircle, Mic, Pause, Play, RotateCcw, Square, Volume2, X } from 'lucide-vue-next'
 import WaveSurfer from 'wavesurfer.js'
 import Regions from 'wavesurfer.js/dist/plugins/regions.esm.js'
 import { clock, errorText, mergeSegment, services, type Segment, type Session } from '../api'
 import { boundedRecordingEnd, nextCueAfter, normalizeCuePoints } from '../cues'
 import { Microphone, wavBase64 } from '../recorder'
 import { waveformPeaks } from '../waveform_peaks'
+import RuntimeErrorNotice from '../components/RuntimeErrorNotice.vue'
 
 const props = defineProps<{ session: Session; importing: boolean; importError: string }>()
 const emit = defineEmits<{ locked: [value: boolean]; session: [value: Session]; review: []; browse: [] }>()
@@ -403,7 +404,8 @@ onBeforeUnmount(() => {
       <button v-if="phase !== 'completed' && segments.length" type="button" class="btn" :disabled="locked || importing" @click="finish"><Flag :size="15" />结束练习并进入复盘</button>
     </header>
 
-    <div v-if="error || importError" class="notice-error mb-4" role="alert"><TriangleAlert :size="17" class="mt-0.5 shrink-0" /><span>{{ error || importError }}</span></div>
+    <RuntimeErrorNotice v-if="error || importError" :message="error || importError" class="mb-4" />
+    <RuntimeErrorNotice :message="waveError" only-ffmpeg class="mb-4" />
     <div class="grid min-w-0 gap-5">
         <section class="surface min-w-0 overflow-hidden" aria-label="原声和波形">
           <div class="divider flex flex-wrap items-center justify-between gap-3 border-b px-5 py-3.5">

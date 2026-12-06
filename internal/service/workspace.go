@@ -15,6 +15,7 @@ import (
 
 	"ci-trainer/internal/config"
 	"ci-trainer/internal/db"
+	"ci-trainer/internal/media"
 	"github.com/google/uuid"
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 )
@@ -36,6 +37,7 @@ type Workspace struct {
 	trashCleanup sync.WaitGroup
 	models       *ASRModelManager
 	review       *ReviewService
+	runtimeDeps  *RuntimeDependencyService
 	mediaBase    string
 	mediaServer  *http.Server
 }
@@ -61,6 +63,11 @@ func OpenWorkspace(root string) (*Workspace, error) {
 	if err != nil {
 		return nil, err
 	}
+	if root == "" && paths.LegacyDataDir != "" {
+		if info, err := os.Lstat(filepath.Join(paths.LegacyDataDir, "data.db")); err == nil && info.Mode().IsRegular() {
+			legacyRoot = paths.LegacyDataDir
+		}
+	}
 	return openWorkspacePaths(paths, legacyRoot)
 }
 
@@ -80,6 +87,7 @@ func openWorkspacePaths(paths *config.Paths, legacyRoot string) (*Workspace, err
 		return nil, fmt.Errorf("无法打开便携数据库 %s: %w", paths.DataDir, err)
 	}
 	w := &Workspace{root: paths.DataDir, paths: paths, db: conn, ctx: ctx, cancel: cancel}
+	media.SetManagedToolDirectory(filepath.Join(paths.DataDir, "bin"))
 	if err := w.normalizeStoredPaths(ctx, legacyRoot); err != nil {
 		cancel()
 		conn.Close()
@@ -87,13 +95,15 @@ func openWorkspacePaths(paths *config.Paths, legacyRoot string) (*Workspace, err
 	}
 	w.models = NewASRModelManager(w)
 	w.review = NewReviewService(w)
+	w.runtimeDeps = NewRuntimeDependencyService(w)
 	return w, nil
 }
 
-func (w *Workspace) ASRModels() *ASRModelManager { return w.models }
-func (w *Workspace) Reviews() *ReviewService     { return w.review }
-func (w *Workspace) DataDir() string             { return w.paths.DataDir }
-func (w *Workspace) IsLibraryMigrating() bool    { return w.libraryMigrating.Load() }
+func (w *Workspace) ASRModels() *ASRModelManager                    { return w.models }
+func (w *Workspace) Reviews() *ReviewService                        { return w.review }
+func (w *Workspace) RuntimeDependencies() *RuntimeDependencyService { return w.runtimeDeps }
+func (w *Workspace) DataDir() string                                { return w.paths.DataDir }
+func (w *Workspace) IsLibraryMigrating() bool                       { return w.libraryMigrating.Load() }
 
 func (w *Workspace) ResolveMaterialAbsPath(storedPath string) (string, error) {
 	local, err := filepath.Localize(storedPath)
@@ -162,6 +172,9 @@ func (w *Workspace) Close() {
 	}
 	w.review.close()
 	w.models.close()
+	if w.runtimeDeps != nil {
+		w.runtimeDeps.close()
+	}
 	if err := w.db.Close(); err != nil {
 		w.report(err)
 	}

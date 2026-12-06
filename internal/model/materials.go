@@ -18,6 +18,7 @@ type Material struct {
 type MaterialFolder struct {
 	ID            string     `json:"id" db:"id"`
 	Name          string     `json:"name" db:"name"`
+	ParentID      string     `json:"parentId" db:"parent_id"`
 	IsDeleted     bool       `json:"isDeleted" db:"is_deleted"`
 	DeletedAt     *time.Time `json:"deletedAt" db:"deleted_at"`
 	CreatedAt     time.Time  `json:"createdAt" db:"created_at"`

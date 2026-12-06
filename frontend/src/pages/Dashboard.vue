@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { Archive, AudioLines, ChevronRight, Clock3, Film, Layers3, LoaderCircle, Play, Search, Trash2, TriangleAlert } from 'lucide-vue-next'
+import { Archive, AudioLines, ChevronRight, Clock3, Film, Layers3, LoaderCircle, Play, Search, Trash2 } from 'lucide-vue-next'
 import { clock, errorText, services, sessionLabel, type SessionSummary } from '../api'
 import ImportZone from '../components/ImportZone.vue'
+import RuntimeErrorNotice from '../components/RuntimeErrorNotice.vue'
 
 defineProps<{ importing: boolean; importError: string }>()
 const emit = defineEmits<{ browse: []; practice: [session: SessionSummary]; review: [session: SessionSummary]; deleted: [id: string] }>()
@@ -56,7 +57,7 @@ onMounted(refresh)
       <p class="muted mt-2">导入一段素材开始练习，或回到上一次的进度。</p>
     </header>
     <ImportZone :busy="importing" @browse="emit('browse')" />
-    <p v-if="importError" class="notice-error mt-4" role="alert"><TriangleAlert :size="17" class="mt-0.5 shrink-0" />{{ importError }}</p>
+    <RuntimeErrorNotice v-if="importError" :message="importError" class="mt-4" />
 
     <section class="mt-9" aria-labelledby="history-title">
       <div class="mb-4 flex flex-wrap items-center justify-between gap-3">
@@ -76,7 +77,7 @@ onMounted(refresh)
           </select>
         </div>
       </div>
-      <div v-if="error" class="notice-error mb-4" role="alert"><TriangleAlert :size="17" class="mt-0.5 shrink-0" />{{ error }}</div>
+      <RuntimeErrorNotice v-if="error" :message="error" class="mb-4" />
       <div v-if="loading" class="surface quiet flex min-h-32 items-center justify-center gap-2.5">
         <LoaderCircle :size="18" class="animate-spin" />正在读取历史练习
       </div>

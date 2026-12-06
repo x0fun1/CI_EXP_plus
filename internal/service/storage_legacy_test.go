@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -97,6 +98,117 @@ func TestPortableStartupImportsLegacyWithoutChangingSource(t *testing.T) {
 				t.Fatal("model selection did not migrate into config.json")
 			}
 		})
+	}
+}
+
+func TestMacApplicationSupportImportsOldBundleDataWithoutRemovingIt(t *testing.T) {
+	ctx := context.Background()
+	appParent, home := t.TempDir(), t.TempDir()
+	legacyRoot := filepath.Join(appParent, "data")
+	paths := &config.Paths{
+		AppRoot:           filepath.Join(home, "Library", "Application Support", "CI_EXP_plus"),
+		DataDir:           filepath.Join(home, "Library", "Application Support", "CI_EXP_plus", "data"),
+		DefaultLibraryDir: filepath.Join(home, "Library", "Application Support", "CI_EXP_plus", "library"),
+		LegacyDataDir:     legacyRoot,
+		LegacyLibraryDir:  filepath.Join(appParent, "library"),
+	}
+	materialID, sessionID := uuid.NewString(), uuid.NewString()
+	oldMedia := filepath.Join(paths.LegacyLibraryDir, "真题", "speech.wav")
+	legacyConfig, err := json.Marshal(struct {
+		ActiveASRModel string `json:"active_asr_model"`
+		LibraryPath    string `json:"library_path"`
+	}{"sense-voice-small", paths.LegacyLibraryDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]string{
+		filepath.Join(legacyRoot, "config.json"):                               string(legacyConfig),
+		filepath.Join(legacyRoot, "material-library-preferences.json"):         `{"sortBy":"name","direction":"asc"}`,
+		filepath.Join(legacyRoot, "models", "sense-voice-small", "tokens.txt"): "model vocabulary",
+		filepath.Join(legacyRoot, "bin", "ffmpeg"):                             "ffmpeg payload",
+		filepath.Join(legacyRoot, "backups", "user-snapshot.db"):               "user backup",
+		oldMedia: "original audio bytes",
+	}
+	for path, content := range files {
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	legacy, err := db.Open(ctx, filepath.Join(legacyRoot, "data.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := legacy.Exec(`INSERT INTO materials(id,name,stored_path,media_type,duration_ms) VALUES(?,?,?,?,?)`,
+		materialID, "speech.wav", oldMedia, "audio", 12000); err != nil {
+		legacy.Close()
+		t.Fatal(err)
+	}
+	if _, err := legacy.Exec(`INSERT INTO sessions(id,title,media_path,media_type,duration_ms,material_id,status)
+		VALUES(?,?,?,?,?,?,?)`, sessionID, "Legacy session", oldMedia, "audio", 12000, materialID, "completed"); err != nil {
+		legacy.Close()
+		t.Fatal(err)
+	}
+	if err := legacy.Close(); err != nil {
+		t.Fatal(err)
+	}
+	beforeDB := legacyDBFingerprints(t, legacyRoot)
+	beforeFiles := make(map[string][]byte, len(files))
+	for path := range files {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		beforeFiles[path] = data
+	}
+
+	w, err := openWorkspacePaths(paths, legacyRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	if paths.DataDir == legacyRoot || paths.LibraryDir() != paths.DefaultLibraryDir {
+		t.Fatalf("migration did not select the new Application Support roots: data=%s library=%s", paths.DataDir, paths.LibraryDir())
+	}
+	if w.paths.ActiveASRModel() != "sense-voice-small" {
+		t.Fatalf("model selection was not preserved: %q", w.paths.ActiveASRModel())
+	}
+	var persistedConfig struct {
+		LibraryPath string `json:"library_path"`
+	}
+	configBytes, readErr := os.ReadFile(filepath.Join(paths.DataDir, "config.json"))
+	decodeErr := json.Unmarshal(configBytes, &persistedConfig)
+	if readErr != nil || decodeErr != nil || persistedConfig.LibraryPath != "" {
+		t.Fatalf("legacy default library path was not made relocatable: %s, read=%v decode=%v", configBytes, readErr, decodeErr)
+	}
+	var storedPath, mediaPath string
+	if err := w.db.QueryRow(`SELECT stored_path FROM materials WHERE id=?`, materialID).Scan(&storedPath); err != nil || storedPath != filepath.ToSlash(filepath.Join("真题", "speech.wav")) {
+		t.Fatalf("material path was not relocated: %q, %v", storedPath, err)
+	}
+	if err := w.db.QueryRow(`SELECT media_path FROM sessions WHERE id=?`, sessionID).Scan(&mediaPath); err != nil || mediaPath != "" {
+		t.Fatalf("session should use its migrated material identity: %q, %v", mediaPath, err)
+	}
+	for source, expected := range beforeFiles {
+		if actual, err := os.ReadFile(source); err != nil || string(actual) != string(expected) {
+			t.Fatalf("source data was altered at %s: %q, %v", source, actual, err)
+		}
+	}
+	if after := legacyDBFingerprints(t, legacyRoot); !reflect.DeepEqual(beforeDB, after) {
+		t.Fatalf("source database was changed: before %+v, after %+v", beforeDB, after)
+	}
+	for destination, expected := range map[string]string{
+		filepath.Join(paths.DefaultLibraryDir, "真题", "speech.wav"):                "original audio bytes",
+		filepath.Join(paths.DataDir, "material-library-preferences.json"):         `{"sortBy":"name","direction":"asc"}`,
+		filepath.Join(paths.DataDir, "models", "sense-voice-small", "tokens.txt"): "model vocabulary",
+		filepath.Join(paths.DataDir, "bin", "ffmpeg"):                             "ffmpeg payload",
+		filepath.Join(paths.DataDir, "backups", "user-snapshot.db"):               "user backup",
+	} {
+		data, err := os.ReadFile(destination)
+		if err != nil || string(data) != expected {
+			t.Fatalf("migrated data was not preserved at %s: %q, %v", destination, data, err)
+		}
 	}
 }
 

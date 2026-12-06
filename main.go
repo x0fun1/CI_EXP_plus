@@ -61,7 +61,7 @@ func run() error {
 		Bind: []any{
 			service.NewSessionService(workspace), service.NewMaterialService(workspace), service.NewSegmentService(workspace), service.NewConfigService(workspace),
 			service.NewLLMService(workspace), service.NewExportService(workspace),
-			workspace.ASRModels(), workspace.Reviews(), service.NewStorageService(workspace),
+			workspace.ASRModels(), workspace.Reviews(), workspace.RuntimeDependencies(), service.NewStorageService(workspace),
 		},
 	})
 }

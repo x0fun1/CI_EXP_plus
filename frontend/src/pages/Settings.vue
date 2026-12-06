@@ -1,13 +1,15 @@
 <script setup lang="ts">
-import { nextTick, onMounted, ref } from 'vue'
-import { BookOpenText, CheckCircle2, Cpu, Eye, EyeOff, HardDrive, LoaderCircle, Plus, Save, Server, Trash2, TriangleAlert } from 'lucide-vue-next'
+import { nextTick, onMounted, ref, watch } from 'vue'
+import { BookOpenText, CheckCircle2, Cpu, Eye, EyeOff, HardDrive, HardDriveDownload, LoaderCircle, Plus, Save, Server, Trash2, TriangleAlert } from 'lucide-vue-next'
 import { errorText, protocolLabel, services, type LLMProfile, type PromptTemplate, type Protocol } from '../api'
 import ASRModels from '../components/ASRModels.vue'
+import RuntimeDependencies from '../components/RuntimeDependencies.vue'
 import StorageSettings from '../components/StorageSettings.vue'
 
-type Tab = 'asr' | 'profiles' | 'prompts' | 'storage'
+type Tab = 'runtime' | 'asr' | 'profiles' | 'prompts' | 'storage'
 const props = defineProps<{ initialTab: Tab }>()
 const tabs = [
+  { id: 'runtime', title: '运行依赖', icon: HardDriveDownload },
   { id: 'asr', title: '本地语音识别', icon: Cpu },
   { id: 'profiles', title: '大语言模型', icon: Server },
   { id: 'prompts', title: '提示词模板', icon: BookOpenText },
@@ -38,6 +40,8 @@ const showKey = ref(false)
 const promptEditor = ref<HTMLTextAreaElement>()
 const confirmDialog = ref<HTMLDialogElement>()
 const variables = ['{{source_text}}', '{{target_text}}', '{{context_history}}']
+
+watch(() => props.initialTab, value => { tab.value = value })
 
 async function action(label: string, callback: () => Promise<void>) {
   if (busy.value) return
@@ -167,6 +171,7 @@ onMounted(() => {
         <p v-if="error && (tab === 'profiles' || tab === 'prompts')" class="notice-error" role="alert"><TriangleAlert :size="17" class="mt-0.5 shrink-0" />{{ error }}</p>
         <div v-if="busy && (tab === 'profiles' || tab === 'prompts')" class="notice-info" aria-live="polite"><LoaderCircle :size="17" class="mt-0.5 shrink-0 animate-spin" />{{ busy }}…</div>
         <ASRModels v-if="tab === 'asr'" />
+        <RuntimeDependencies v-else-if="tab === 'runtime'" />
         <StorageSettings v-else-if="tab === 'storage'" />
 
         <template v-else-if="tab === 'profiles'">

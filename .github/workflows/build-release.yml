@@ -3,14 +3,41 @@ name: Build desktop packages
 on:
   workflow_dispatch:
   push:
+    branches: [main]
     tags: ['v*']
 
 permissions:
   contents: write
 
 jobs:
+  release-metadata:
+    name: Resolve timestamped release names
+    runs-on: ubuntu-latest
+    outputs:
+      stamp: ${{ steps.names.outputs.stamp }}
+      tag: ${{ steps.names.outputs.tag }}
+      title: ${{ steps.names.outputs.title }}
+    steps:
+      - name: Resolve a unique Beijing timestamp
+        id: names
+        shell: bash
+        run: |
+          printf -v run_number '%010d' "$GITHUB_RUN_NUMBER"
+          stamp="$(TZ=Asia/Shanghai date +%Y%m%d-%H%M%S)-r${run_number}"
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" == v* ]]; then
+            tag="$GITHUB_REF_NAME"
+          else
+            tag="build-$stamp"
+          fi
+          {
+            echo "stamp=$stamp"
+            echo "tag=$tag"
+            echo "title=build $stamp"
+          } >> "$GITHUB_OUTPUT"
+
   build-windows:
     name: Build Windows x64 packages
+    needs: [release-metadata]
     runs-on: windows-latest
     timeout-minutes: 45
     permissions:
@@ -65,18 +92,21 @@ jobs:
           $goBin >> $env:GITHUB_PATH
       - name: Build portable ZIP and NSIS installer
         shell: pwsh
-        run: ./scripts/build-windows.ps1 -ReleaseDirectory build/release
+        env:
+          BUILD_STAMP: ${{ needs.release-metadata.outputs.stamp }}
+        run: ./scripts/build-windows.ps1 -ReleaseDirectory build/release -BuildStamp $env:BUILD_STAMP
       - uses: actions/upload-artifact@v4
         with:
-          name: CI_EXP_plus-windows-amd64
+          name: CI_EXP_plus-windows-amd64-${{ needs.release-metadata.outputs.stamp }}
           path: |
-            build/release/CI_EXP_plus-windows-amd64-portable.zip
-            build/release/CI_EXP_plus-windows-amd64-installer.exe
+            build/release/CI_EXP_plus-${{ needs.release-metadata.outputs.stamp }}-windows-amd64-portable.zip
+            build/release/CI_EXP_plus-${{ needs.release-metadata.outputs.stamp }}-windows-amd64-installer.exe
           if-no-files-found: error
           compression-level: 0
 
   build-macos:
     name: Build macOS packages
+    needs: [release-metadata]
     runs-on: macos-latest
     timeout-minutes: 45
     permissions:
@@ -103,19 +133,21 @@ jobs:
           echo "$go_bin" >> "$GITHUB_PATH"
       - name: Build portable app ZIP and installer DMG
         shell: bash
-        run: bash scripts/build-macos.sh build/release
+        env:
+          BUILD_STAMP: ${{ needs.release-metadata.outputs.stamp }}
+        run: bash scripts/build-macos.sh build/release "$BUILD_STAMP"
       - uses: actions/upload-artifact@v4
         with:
-          name: CI_EXP_plus-macos
+          name: CI_EXP_plus-macos-${{ needs.release-metadata.outputs.stamp }}
           path: |
-            build/release/CI_EXP_plus-macos-portable.zip
-            build/release/CI_EXP_plus-macos-installer.dmg
+            build/release/CI_EXP_plus-${{ needs.release-metadata.outputs.stamp }}-macos-universal-portable.zip
+            build/release/CI_EXP_plus-${{ needs.release-metadata.outputs.stamp }}-macos-universal-installer.dmg
           if-no-files-found: error
           compression-level: 0
 
   release:
     name: Publish GitHub Release
-    needs: [build-windows, build-macos]
+    needs: [release-metadata, build-windows, build-macos]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -126,12 +158,13 @@ jobs:
           path: release
       - uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || format('build-{0}', github.run_number) }}
+          tag_name: ${{ needs.release-metadata.outputs.tag }}
+          name: ${{ needs.release-metadata.outputs.title }}
           target_commitish: ${{ github.sha }}
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: |
-            release/CI_EXP_plus-windows-amd64-portable.zip
-            release/CI_EXP_plus-windows-amd64-installer.exe
-            release/CI_EXP_plus-macos-portable.zip
-            release/CI_EXP_plus-macos-installer.dmg
+            release/CI_EXP_plus-${{ needs.release-metadata.outputs.stamp }}-windows-amd64-portable.zip
+            release/CI_EXP_plus-${{ needs.release-metadata.outputs.stamp }}-windows-amd64-installer.exe
+            release/CI_EXP_plus-${{ needs.release-metadata.outputs.stamp }}-macos-universal-portable.zip
+            release/CI_EXP_plus-${{ needs.release-metadata.outputs.stamp }}-macos-universal-installer.dmg

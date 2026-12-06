@@ -214,6 +214,9 @@ func (w *Workspace) withSegmentPaths(segment model.Segment) model.Segment {
 
 func (w *Workspace) historicalMaterialRoots(legacyRoot string) []string {
 	roots := []string{w.paths.DefaultLibraryDir, filepath.Join(w.root, materialDirectory)}
+	if w.paths.LegacyLibraryDir != "" {
+		roots = append(roots, w.paths.LegacyLibraryDir)
+	}
 	if legacyRoot != "" {
 		roots = append(roots, filepath.Join(legacyRoot, materialDirectory))
 	}

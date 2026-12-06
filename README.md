@@ -4,9 +4,9 @@
 
 ## 使用
 
-可以在 [GitHub Releases](https://github.com/x0fun1/CI_EXP_plus/releases) 下载便携版或安装版。各发行包都包含 SenseVoice 所需的本地运行库；两款模型的权重在设置中按需下载，保存在应用数据目录。
+可以在 [GitHub Releases](https://github.com/x0fun1/CI_EXP_plus/releases) 下载便携版或安装版。各发行包都包含 SenseVoice 所需的本地运行库；模型权重和 FFmpeg/FFprobe 均在设置中按需下载，并保存在应用数据目录。
 
-Windows 需要 WebView2。请将 `ffmpeg.exe` 和 `ffprobe.exe` 加入 `PATH`，或放在 `CITrainer.exe` 同一目录。macOS 可以用 `brew install ffmpeg` 安装所需的两个工具。便携 ZIP 解压后保留其中的程序和运行库；使用 macOS DMG 时，将 `.app` 复制到自己的可写目录（例如 `~/Applications`），不要直接从磁盘映像启动。macOS 的 CI 构建使用临时签名，未提交 Apple 公证。
+Windows 需要 WebView2。应用优先使用「设置 → 运行依赖」下载到 `data/bin/` 的 FFmpeg 和 FFprobe，也可回退到系统 `PATH`。首次导入或导出时若尚未就绪，可从提示按钮直接前往下载。便携 ZIP 解压后保留其中的程序和运行库；使用 macOS DMG 时，将 `.app` 复制到自己的可写目录（例如 `~/Applications`），不要直接从磁盘映像启动。macOS 的 CI 构建使用临时签名，未提交 Apple 公证。
 
 1. 在「素材库」导入音视频，再从素材卡片点击「开始练习」。也可以在工作台拖入音视频，直接开始练习。新导入的文件会复制到当前素材库。
 2. 在练习室选择「实时盲听」或「预设打点」。预设模式下打开「在波形上打点」，点击添加，拖动虚线调整，或用下方的按钮删除。播放时按 **Space** 暂停原文并开始口译。播放到预设打点或原声末尾也会自动开始录音。
@@ -17,7 +17,7 @@ Windows 需要 WebView2。请将 `ffmpeg.exe` 和 `ffprobe.exe` 加入 `PATH`，
 
 ## 便携存储与迁移
 
-数据库、配置、录音、融合音频和 ASR 模型放在程序旁的 `data/`；默认素材库为同级的 `library/`。在 macOS 上，这两个目录与 `.app` 同级。请将应用安装或解压到可写位置；搬动便携版前先关闭应用，并带上这两个目录。开发测试可通过 `CI_TRAINER_DATA_DIR` 指定隔离目录。
+数据库、配置、录音、融合音频、ASR 模型和托管运行依赖放在程序旁的 `data/`；默认素材库为同级的 `library/`。macOS 上，可写目录中的 `.app` 使用同级数据目录；安装在 `/Applications` 等不可写位置时，数据改存于 `~/Library/Application Support/CI_EXP_plus/data/` 和 `library/`。升级启动时会把旧 `.app` 旁的数据复制到新位置并保留来源。请将应用安装或解压到可写位置；搬动便携版前先关闭应用，并带上数据目录和素材库。开发测试可通过 `CI_TRAINER_DATA_DIR` 指定隔离目录。
 
 「设置 → 存储与路径管理」可以查看和打开目录，也可以更改素材库位置或恢复默认。应用会先复制并校验全部文件（包括回收站中的素材），再切换路径和清理旧目录。迁移过程中请保持两块磁盘连接，且不要用其他程序修改正在迁移的文件。素材库工具栏也提供「打开素材库位置」。
 
@@ -25,7 +25,7 @@ Windows 需要 WebView2。请将 `ffmpeg.exe` 和 `ffprobe.exe` 加入 `PATH`，
 
 ## 素材库和回收站
 
-- 在根目录将素材卡片拖到文件夹上归类。在文件夹内将卡片拖到面包屑的「全部素材」，即可移回根目录。
+- 素材库支持中英文名称自然排序和升序/降序偏好。可在根目录将素材卡片拖到文件夹上归类，也可多选素材后批量移动；在文件夹内将卡片拖到面包屑的「全部素材」，即可移回根目录。
 - 「清空素材库」把所有素材和文件夹移入回收站。恢复文件夹会恢复当时随它一起移入回收站的素材。单独恢复素材时，如果原文件夹仍在回收站或已删除，素材会回到根目录。
 - 文件和文件夹移入回收站满 7 天后即可自动清理。应用启动时检查一次，运行期间每 6 小时再检查一次。
 - 「彻底删除」和「清空回收站」会移除应用托管的文件。历史练习的录音、文稿和打点仍保存在场次里，但可能无法回听已彻底删除的原声。移动素材库时，已导入的原声会随素材库切换位置。
@@ -54,14 +54,14 @@ $env:Path = "$(go env GOPATH)\bin;$env:Path"
 
 在 macOS 上安装 Xcode Command Line Tools、Go、Node.js 和 Wails CLI 后，可运行 `bash scripts/build-macos.sh build/release`，生成通用架构的 `.app`、便携 ZIP 和带 Applications 快捷方式的 DMG。首次录音时需要允许麦克风访问。
 
-在 [Actions → Build desktop packages](https://github.com/x0fun1/CI_EXP_plus/actions/workflows/build-release.yml) 手动运行，或推送 `v*` 版本标签。Windows 和 macOS 构建都成功后，工作流会自动发布 GitHub Release。手动从 `main` 运行时会按运行编号创建标签（例如 `build-3`）；标签触发的构建沿用该版本标签。每次发布包含四个文件：
+在 [Actions → Build desktop packages](https://github.com/x0fun1/CI_EXP_plus/actions/workflows/build-release.yml) 手动运行，或推送到 `main`，工作流会在 Windows 和 macOS 构建都成功后自动发布 GitHub Release。标签触发仍兼容人工推送的 `v*` 版本标签。自动构建使用北京时间时间戳命名，Tag 类似 `build-20261206-233045-r0000000005`，四个产物使用相同时间戳：
 
-- `CI_EXP_plus-windows-amd64-portable.zip`
-- `CI_EXP_plus-windows-amd64-installer.exe`
-- `CI_EXP_plus-macos-portable.zip`
-- `CI_EXP_plus-macos-installer.dmg`
+- `CI_EXP_plus-<时间戳>-windows-amd64-portable.zip`
+- `CI_EXP_plus-<时间戳>-windows-amd64-installer.exe`
+- `CI_EXP_plus-<时间戳>-macos-universal-portable.zip`
+- `CI_EXP_plus-<时间戳>-macos-universal-installer.dmg`
 
-这四个发行包不含模型权重或 FFmpeg 可执行文件。
+这四个发行包不含模型权重或 FFmpeg 可执行文件；FFmpeg 与 FFprobe 可在设置中校验或一键下载到本地数据目录。
 
 前端检查使用 `npm ci` 和 `npm run build`，工作目录为 `frontend`。Go 检查使用 `go test ./...`。Windows 上运行 Go 测试前，需要将 `sherpa-onnx-go-windows` 模块中对应架构的 `lib` 子目录加入 `PATH`。
 

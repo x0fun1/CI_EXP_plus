@@ -26,7 +26,7 @@ const navigationError = ref('')
 const importing = ref(false)
 const importError = ref('')
 const dark = ref(localStorage.getItem('theme') !== 'light')
-const settingsTab = ref<'asr' | 'profiles' | 'prompts'>('asr')
+const settingsTab = ref<'runtime' | 'asr' | 'profiles' | 'prompts' | 'storage'>('asr')
 document.documentElement.classList.toggle('dark', dark.value)
 
 function navigate(target: Page) {
@@ -66,6 +66,10 @@ function openSettings(tab: typeof settingsTab.value) {
   navigate('settings')
 }
 
+function openRuntimeSettings() {
+  openSettings('runtime')
+}
+
 function theme() {
   document.documentElement.classList.toggle('dark', dark.value)
   localStorage.setItem('theme', dark.value ? 'dark' : 'light')
@@ -86,6 +90,7 @@ async function importMedia(path?: string) {
 
 onMounted(() => {
   theme()
+  window.addEventListener('ci-trainer:open-runtime-settings', openRuntimeSettings)
   window.runtime?.OnFileDrop((_x, _y, paths) => {
     if (page.value === 'materials') {
       void materialLibrary.value?.importFiles(paths)
@@ -95,7 +100,10 @@ onMounted(() => {
     else if (paths.length > 1) importError.value = '每次导入一个音频或视频文件。'
   }, true)
 })
-onBeforeUnmount(() => window.runtime?.OnFileDropOff())
+onBeforeUnmount(() => {
+  window.runtime?.OnFileDropOff()
+  window.removeEventListener('ci-trainer:open-runtime-settings', openRuntimeSettings)
+})
 </script>
 
 <template>

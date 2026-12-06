@@ -11,14 +11,26 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
 type Info struct {
 	Type       string
 	DurationMs int64
+}
+
+var managedToolDirectory atomic.Value
+
+func init() { managedToolDirectory.Store("") }
+
+// SetManagedToolDirectory configures the application's writable bin directory.
+// The value is read for every command so a successful download is usable at once.
+func SetManagedToolDirectory(directory string) {
+	managedToolDirectory.Store(directory)
 }
 
 func Command(ctx context.Context, binary string, args ...string) *exec.Cmd {
@@ -28,20 +40,27 @@ func Command(ctx context.Context, binary string, args ...string) *exec.Cmd {
 }
 
 func Tool(name string) (string, error) {
-	if exe, err := os.Executable(); err == nil {
-		extension := filepath.Ext(exe)
-		if !strings.EqualFold(extension, ".exe") {
-			extension = ""
-		}
-		local := filepath.Join(filepath.Dir(exe), name+extension)
-		if stat, err := os.Stat(local); err == nil && stat.Mode().IsRegular() {
+	if name != "ffmpeg" && name != "ffprobe" {
+		return "", fmt.Errorf("不支持的媒体工具 %q", name)
+	}
+	tool := name
+	if runtime.GOOS == "windows" {
+		tool += ".exe"
+	}
+	if directory, ok := managedToolDirectory.Load().(string); ok && directory != "" {
+		if local := filepath.Join(directory, tool); regularExecutable(local) {
 			return local, nil
 		}
 	}
 	if path, err := exec.LookPath(name); err == nil {
 		return path, nil
 	}
-	return "", fmt.Errorf("找不到 %s。请安装 FFmpeg，或把 ffmpeg 和 ffprobe 放在应用程序旁边", name)
+	return "", fmt.Errorf("[FFMPEG_MISSING] 找不到 %s。请前往设置 → 运行依赖，一键下载 FFmpeg 与 FFprobe", name)
+}
+
+func regularExecutable(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.Mode().IsRegular()
 }
 
 func Run(ctx context.Context, tool string, args ...string) ([]byte, error) {

@@ -1,14 +1,22 @@
 param(
     [string] $ModelDirectory,
     [switch] $BundleFFmpeg,
-    [string] $ReleaseDirectory
+    [string] $ReleaseDirectory,
+    [string] $BuildStamp
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'build-stamp.ps1')
 $project = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $release = $PSBoundParameters.ContainsKey('ReleaseDirectory')
 if ($release -and ([string]::IsNullOrWhiteSpace($ReleaseDirectory) -or $ModelDirectory -or $BundleFFmpeg)) {
     throw 'Supply a release directory without -ModelDirectory or -BundleFFmpeg.'
+}
+if ($release -and !$BuildStamp) {
+    $BuildStamp = New-BeijingBuildStamp
+}
+if ($release -and $BuildStamp -notmatch '^\d{8}-\d{6}-(r\d+|local)$') {
+    throw 'BuildStamp must be YYYYMMDD-HHMMSS-rN or YYYYMMDD-HHMMSS-local.'
 }
 $previousEnvironment = @{}
 foreach ($name in @('Path', 'CGO_ENABLED', 'CI_TRAINER_NSIS_RUNTIME_DIR', 'CI_TRAINER_NSIS_INSTALLER')) {
@@ -59,8 +67,8 @@ try {
             }
         }
         if (!(Get-Command makensis.exe -ErrorAction SilentlyContinue)) { throw 'Install NSIS and place makensis.exe on PATH.' }
-        $installerName = 'CI_EXP_plus-windows-amd64-installer.exe'
-        $portableName = 'CI_EXP_plus-windows-amd64-portable.zip'
+        $installerName = "CI_EXP_plus-$BuildStamp-windows-amd64-installer.exe"
+        $portableName = "CI_EXP_plus-$BuildStamp-windows-amd64-portable.zip"
         $installer = Join-Path $scratch $installerName
         $env:CI_TRAINER_NSIS_RUNTIME_DIR = $nativeLib
         $env:CI_TRAINER_NSIS_INSTALLER = $installer

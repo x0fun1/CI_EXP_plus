@@ -9,6 +9,11 @@ if [[ $(uname -s) != Darwin ]]; then
 fi
 
 release_dir=${1:-build/release}
+build_stamp=${2:-"$(TZ=Asia/Shanghai date +%Y%m%d-%H%M%S)-local"}
+[[ "$build_stamp" =~ ^[0-9]{8}-[0-9]{6}-(r[0-9]+|local)$ ]] || {
+  printf 'Build stamp must be YYYYMMDD-HHMMSS-rN or YYYYMMDD-HHMMSS-local.\n' >&2
+  exit 1
+}
 mkdir -p "$release_dir"
 release_dir=$(cd "$release_dir" && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/ci-trainer-macos.XXXXXXXX")
@@ -95,8 +100,8 @@ codesign --force --sign "$signing_identity" "${sign_flags[@]}" \
   --entitlements build/darwin/entitlements.plist "$bundle"
 codesign --verify --strict --deep "$bundle"
 
-zip=CI_EXP_plus-macos-portable.zip
-dmg=CI_EXP_plus-macos-installer.dmg
+zip="CI_EXP_plus-$build_stamp-macos-universal-portable.zip"
+dmg="CI_EXP_plus-$build_stamp-macos-universal-installer.dmg"
 ditto -c -k --sequesterRsrc --keepParent "$bundle" "$work/$zip"
 ln -s /Applications "$stage/Applications"
 hdiutil create -volname "$app_name" -srcfolder "$stage" -format UDZO "$work/$dmg"

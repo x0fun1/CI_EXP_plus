@@ -22,10 +22,10 @@ func NewMaterialService(w *Workspace) *MaterialService { return &MaterialService
 const materialSelect = `SELECT m.id,m.name,COALESCE(NULLIF(m.stored_path,''),m.legacy_external_path),m.media_type,m.duration_ms,m.size_bytes,
 	COALESCE(m.folder_id,''),COALESCE(m.is_deleted,0),m.deleted_at,m.created_at FROM materials m`
 
-const activeMaterialPage = ` WHERE COALESCE(m.folder_id,'')=? AND COALESCE(m.is_deleted,0)=0 ORDER BY m.created_at DESC,m.id`
+const activeMaterialPage = ` WHERE COALESCE(m.folder_id,'')=? AND COALESCE(m.is_deleted,0)=0`
 
 const folderSelect = `SELECT f.id,f.name,COALESCE(f.is_deleted,0),f.deleted_at,f.created_at,
-	COUNT(m.id),COALESCE(SUM(m.size_bytes),0) FROM material_folders f LEFT JOIN materials m
+	COUNT(m.id),COALESCE(SUM(m.size_bytes),0),COALESCE(f.parent_id,'') FROM material_folders f LEFT JOIN materials m
 	ON m.folder_id=f.id AND COALESCE(m.is_deleted,0)=COALESCE(f.is_deleted,0)`
 
 // The SQLite driver writes Go's UTC time representation by default. SQLite's
@@ -47,7 +47,7 @@ func scanMaterial(row db.Scanner) (model.Material, error) {
 func scanMaterialFolder(row db.Scanner) (model.MaterialFolder, error) {
 	var f model.MaterialFolder
 	var created *time.Time
-	err := row.Scan(&f.ID, &f.Name, &f.IsDeleted, &f.DeletedAt, &created, &f.MaterialCount, &f.SizeBytes)
+	err := row.Scan(&f.ID, &f.Name, &f.IsDeleted, &f.DeletedAt, &created, &f.MaterialCount, &f.SizeBytes, &f.ParentID)
 	if created != nil {
 		f.CreatedAt = *created
 	}
@@ -71,8 +71,8 @@ func materialRows(ctx context.Context, q db.Reader, suffix string, args ...any) 
 	return out, rows.Err()
 }
 
-func materialFolderRows(ctx context.Context, q db.Reader, filterAndOrder string) ([]model.MaterialFolder, error) {
-	rows, err := q.QueryContext(ctx, folderSelect+filterAndOrder)
+func materialFolderRows(ctx context.Context, q db.Reader, filterAndOrder string, args ...any) ([]model.MaterialFolder, error) {
+	rows, err := q.QueryContext(ctx, folderSelect+filterAndOrder, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -136,12 +136,25 @@ func (s *MaterialService) PickMediaFiles() ([]string, error) {
 }
 
 func (s *MaterialService) CreateFolder(name string) (model.MaterialFolder, error) {
+	return s.CreateFolderInFolder(name, "")
+}
+
+func (s *MaterialService) CreateFolderInFolder(name, parentID string) (model.MaterialFolder, error) {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return model.MaterialFolder{}, errors.New("请输入文件夹名称")
 	}
-	folder := model.MaterialFolder{ID: uuid.NewString(), Name: name, CreatedAt: time.Now().UTC()}
-	_, err := s.w.db.ExecContext(s.w.ctx, `INSERT INTO material_folders (id,name,created_at) VALUES (?,?,?)`, folder.ID, folder.Name, folder.CreatedAt)
+	if err := checkMaterialFolderID(parentID); err != nil {
+		return model.MaterialFolder{}, err
+	}
+	folder := model.MaterialFolder{ID: uuid.NewString(), Name: name, ParentID: parentID, CreatedAt: time.Now().UTC()}
+	err := s.mutate(func(ctx context.Context, tx *sql.Tx) error {
+		if err := requireActiveMaterialFolder(ctx, tx, parentID); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `INSERT INTO material_folders (id,name,parent_id,created_at) VALUES (?,?,?,?)`, folder.ID, folder.Name, folder.ParentID, folder.CreatedAt)
+		return err
+	})
 	return folder, err
 }
 
@@ -167,6 +180,7 @@ func (s *MaterialService) ListMaterialsAndFolders(folderID string) (model.Materi
 		return model.MaterialListing{}, err
 	}
 	ctx := s.w.ctx
+	direction := materialSortDirection(s.MaterialSortOrder())
 	tx, err := s.w.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return model.MaterialListing{}, err
@@ -174,11 +188,14 @@ func (s *MaterialService) ListMaterialsAndFolders(folderID string) (model.Materi
 	defer tx.Rollback()
 	out := model.MaterialListing{Folders: []model.MaterialFolder{}}
 	if folderID == "" {
-		out.Folders, err = materialFolderRows(ctx, tx, ` WHERE COALESCE(f.is_deleted,0)=0 GROUP BY f.id ORDER BY f.name COLLATE NOCASE,f.id`)
+		out.Folders, err = materialFolderRows(ctx, tx, ` WHERE COALESCE(f.parent_id,'')='' AND COALESCE(f.is_deleted,0)=0 GROUP BY f.id`)
 	} else {
 		var folder model.MaterialFolder
 		folder, err = scanMaterialFolder(tx.QueryRowContext(ctx, folderSelect+` WHERE f.id=? AND COALESCE(f.is_deleted,0)=0 GROUP BY f.id`, folderID))
 		out.Folder = &folder
+		if err == nil {
+			out.Folders, err = materialFolderRows(ctx, tx, ` WHERE COALESCE(f.parent_id,'')=? AND COALESCE(f.is_deleted,0)=0 GROUP BY f.id`, folderID)
+		}
 	}
 	if err != nil {
 		return model.MaterialListing{}, missing(err, "可用文件夹")
@@ -187,6 +204,8 @@ func (s *MaterialService) ListMaterialsAndFolders(folderID string) (model.Materi
 	if err != nil {
 		return model.MaterialListing{}, err
 	}
+	sortMaterialFolders(out.Folders, direction)
+	sortMaterials(out.Materials, direction)
 	err = tx.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM materials WHERE is_deleted=1)
 		+(SELECT COUNT(*) FROM material_folders WHERE is_deleted=1)`).Scan(&out.TrashCount)
 	if err != nil {
@@ -197,6 +216,15 @@ func (s *MaterialService) ListMaterialsAndFolders(folderID string) (model.Materi
 	}
 	s.resolveMaterialListingPaths(out.Materials)
 	return out, nil
+}
+
+func (s *MaterialService) ListFolderTree() ([]model.MaterialFolder, error) {
+	direction := materialSortDirection(s.MaterialSortOrder())
+	folders, err := materialFolderRows(s.w.ctx, s.w.db, ` WHERE COALESCE(f.is_deleted,0)=0 GROUP BY f.id`)
+	if err != nil {
+		return nil, err
+	}
+	return materialFolderTree(folders, direction), nil
 }
 
 func (s *MaterialService) resolveMaterialListingPaths(items []model.Material) {
@@ -238,18 +266,37 @@ func (s *MaterialService) resolveMaterialListingPaths(items []model.Material) {
 }
 
 func (s *MaterialService) MoveMaterialToFolder(materialID, targetFolderID string) error {
-	if !validID(materialID) {
-		return errors.New("素材编号无效")
-	}
+	return s.MoveMaterials([]string{materialID}, targetFolderID)
+}
+
+func (s *MaterialService) MoveMaterials(materialIDs []string, targetFolderID string) error {
 	if err := checkMaterialFolderID(targetFolderID); err != nil {
 		return err
+	}
+	if len(materialIDs) == 0 {
+		return errors.New("请至少选择一个素材")
+	}
+	seen := make(map[string]struct{}, len(materialIDs))
+	for _, id := range materialIDs {
+		if !validID(id) {
+			return errors.New("素材编号无效")
+		}
+		if _, duplicate := seen[id]; duplicate {
+			return errors.New("素材列表包含重复项目")
+		}
+		seen[id] = struct{}{}
 	}
 	return s.mutate(func(ctx context.Context, tx *sql.Tx) error {
 		if err := requireActiveMaterialFolder(ctx, tx, targetFolderID); err != nil {
 			return err
 		}
-		result, err := tx.ExecContext(ctx, `UPDATE materials SET folder_id=? WHERE id=? AND COALESCE(is_deleted,0)=0`, targetFolderID, materialID)
-		return changed(result, err, "可用素材")
+		for _, id := range materialIDs {
+			result, err := tx.ExecContext(ctx, `UPDATE materials SET folder_id=? WHERE id=? AND COALESCE(is_deleted,0)=0`, targetFolderID, id)
+			if err := changed(result, err, "可用素材"); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 }
 
@@ -274,7 +321,16 @@ func (s *MaterialService) SoftDeleteFolder(id string) error {
 		if err := changed(result, err, "可用文件夹"); err != nil {
 			return err
 		}
-		_, err = tx.ExecContext(ctx, `UPDATE materials SET is_deleted=1,deleted_at=?,deleted_with_folder=1 WHERE folder_id=? AND COALESCE(is_deleted,0)=0`, at, id)
+		const descendants = `WITH RECURSIVE folder_tree(id) AS (
+			SELECT id FROM material_folders WHERE id=?
+		UNION SELECT f.id FROM material_folders f JOIN folder_tree t ON f.parent_id=t.id
+		)`
+		if _, err := tx.ExecContext(ctx, descendants+` UPDATE material_folders SET is_deleted=1,deleted_at=?
+			WHERE id IN (SELECT id FROM folder_tree) AND COALESCE(is_deleted,0)=0`, id, at); err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, descendants+` UPDATE materials SET is_deleted=1,deleted_at=?,deleted_with_folder=1
+			WHERE folder_id IN (SELECT id FROM folder_tree) AND COALESCE(is_deleted,0)=0`, id, at)
 		return err
 	})
 }
@@ -331,12 +387,30 @@ func (s *MaterialService) RestoreFolder(id string) error {
 		return errors.New("文件夹编号无效")
 	}
 	return s.mutate(func(ctx context.Context, tx *sql.Tx) error {
-		result, err := tx.ExecContext(ctx, `UPDATE material_folders SET is_deleted=0,deleted_at=NULL WHERE id=? AND is_deleted=1`, id)
+		var deletedAt *time.Time
+		var parentID string
+		if err := tx.QueryRowContext(ctx, `SELECT deleted_at,COALESCE(parent_id,'') FROM material_folders WHERE id=? AND is_deleted=1`, id).Scan(&deletedAt, &parentID); err != nil {
+			return missing(err, "回收站中的文件夹")
+		}
+		if parentID != "" {
+			if err := requireActiveMaterialFolder(ctx, tx, parentID); err != nil {
+				parentID = ""
+			}
+		}
+		result, err := tx.ExecContext(ctx, `UPDATE material_folders SET is_deleted=0,deleted_at=NULL,parent_id=? WHERE id=? AND is_deleted=1`, parentID, id)
 		if err := changed(result, err, "回收站中的文件夹"); err != nil {
 			return err
 		}
-		_, err = tx.ExecContext(ctx, `UPDATE materials SET is_deleted=0,deleted_at=NULL,deleted_with_folder=0
-			WHERE folder_id=? AND is_deleted=1 AND deleted_with_folder=1`, id)
+		const descendants = `WITH RECURSIVE folder_tree(id) AS (
+			SELECT id FROM material_folders WHERE id=?
+		UNION SELECT f.id FROM material_folders f JOIN folder_tree t ON f.parent_id=t.id
+		)`
+		if _, err := tx.ExecContext(ctx, descendants+` UPDATE material_folders SET is_deleted=0,deleted_at=NULL
+			WHERE id IN (SELECT id FROM folder_tree) AND is_deleted=1 AND deleted_at IS ?`, id, deletedAt); err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, descendants+` UPDATE materials SET is_deleted=0,deleted_at=NULL,deleted_with_folder=0
+			WHERE folder_id IN (SELECT id FROM folder_tree) AND is_deleted=1 AND deleted_with_folder=1 AND deleted_at IS ?`, id, deletedAt)
 		return err
 	})
 }

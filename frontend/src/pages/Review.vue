@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
 import { AudioLines, ChevronDown, ChevronRight, Download, FileText, LoaderCircle, Mic, Pause, Play, RotateCcw, Settings2, Sparkles, TriangleAlert } from 'lucide-vue-next'
 import { clock, errorText, mergeSegment, services, startReviewProcessing, type AIFeedback, type ASRModelInfo, type LLMProfile, type PromptTemplate, type ReviewProgress, type Segment, type Session } from '../api'
+import RuntimeErrorNotice from '../components/RuntimeErrorNotice.vue'
 import { asrLabel, reviewTrackBounds, reviewTrackKinds, reviewTrackLabel, reviewTrackText, reviewTrackTranscript, type ReviewTrackKind } from '../review_tracks'
 import { useVirtualRows } from '../virtual_rows'
 
@@ -361,7 +362,7 @@ onBeforeUnmount(() => {
       </div>
     </header>
 
-    <div v-if="error" class="notice-error mb-4" role="alert"><TriangleAlert :size="17" class="mt-0.5 shrink-0" />{{ error }}</div>
+    <RuntimeErrorNotice v-if="error" :message="error" class="mb-4" />
     <p v-if="exporting" class="notice-info mb-4" role="status"><LoaderCircle :size="17" class="shrink-0 animate-spin" />正在导出…</p>
     <p v-if="exportPath" class="notice-info mb-4" role="status"><Download :size="17" class="shrink-0" />已导出到 {{ exportPath }}</p>
 
@@ -387,7 +388,7 @@ onBeforeUnmount(() => {
         </div>
         <progress v-if="processing || stage === 'completed'" class="h-2 w-full accent-indigo-500" :value="stage === 'idle' || (stage === 'merging_audio' && percent === 0) ? undefined : percent" max="100" aria-label="复盘识别进度"></progress>
       </div>
-      <p v-if="reviewError || reviewProgress?.errorMsg" class="notice-error" role="alert"><TriangleAlert :size="17" class="mt-0.5 shrink-0" />{{ reviewError || reviewProgress?.errorMsg }}</p>
+      <RuntimeErrorNotice v-if="reviewError || reviewProgress?.errorMsg" :message="reviewError || reviewProgress?.errorMsg" />
     </section>
     <p v-else-if="segments.length" class="notice-info mb-5" role="status"><AudioLines :size="17" class="mt-0.5 shrink-0" />结束练习后可生成原译融合音频并识别文稿。</p>
 

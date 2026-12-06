@@ -32,6 +32,7 @@ export interface Material {
 export interface MaterialFolder {
   id: string
   name: string
+  parentId: string
   isDeleted: boolean
   deletedAt: string | null
   createdAt: string
@@ -119,6 +120,28 @@ export interface ASRModelInfo {
   progress: ASRDownloadProgress | null
 }
 
+export interface RuntimeDependencyProgress {
+  phase: 'downloading' | 'extracting' | 'ready' | 'error' | 'canceled'
+  downloadedBytes: number
+  totalBytes: number
+  percent: number
+  bytesPerSecond: number
+  errorMsg: string
+}
+
+export interface RuntimeDependencyInfo {
+  status: 'ready' | 'missing' | 'downloading' | 'extracting' | 'error' | 'unsupported'
+  version: string
+  ffmpegPath: string
+  ffprobePath: string
+  source: 'managed' | 'PATH' | 'mixed' | ''
+  platform: string
+  supported: boolean
+  canDownload: boolean
+  errorMsg: string
+  progress: RuntimeDependencyProgress | null
+}
+
 export type ReviewStage = 'idle' | 'merging_audio' | 'awaiting_model' | 'transcribing' | 'completed' | 'error' | 'canceled'
 
 export interface ReviewProgress {
@@ -164,9 +187,14 @@ interface Services {
     PickMediaFiles(): Promise<string[]>
     ImportMaterial(path: string, folderID: string): Promise<Material>
     CreateFolder(name: string): Promise<MaterialFolder>
+    CreateFolderInFolder(name: string, parentFolderID: string): Promise<MaterialFolder>
     RenameFolder(id: string, newName: string): Promise<MaterialFolder>
     ListMaterialsAndFolders(folderID: string): Promise<MaterialListing>
+    ListFolderTree(): Promise<MaterialFolder[]>
+    MaterialSortOrder(): Promise<'asc' | 'desc'>
+    SetMaterialSortOrder(direction: 'asc' | 'desc'): Promise<void>
     MoveMaterialToFolder(materialID: string, targetFolderID: string): Promise<void>
+    MoveMaterials(materialIDs: string[], targetFolderID: string): Promise<void>
     SoftDeleteMaterial(id: string): Promise<void>
     SoftDeleteFolder(id: string): Promise<void>
     SoftDeleteAllMaterials(): Promise<void>
@@ -198,6 +226,11 @@ interface Services {
     CancelASRModelDownload(id: string): Promise<void>
     SetActiveASRModel(id: string): Promise<void>
     DeleteASRModel(id: string): Promise<void>
+  }
+  RuntimeDependencyService: {
+    GetFFmpegInfo(): Promise<RuntimeDependencyInfo>
+    DownloadFFmpeg(): Promise<void>
+    CancelFFmpegDownload(): Promise<void>
   }
   ReviewService: {
     ProcessSessionForReview(sessionID: string): Promise<void>
@@ -268,6 +301,18 @@ export const protocolLabel: Record<Protocol, string> = {
 
 export function errorText(error: unknown) {
   return error instanceof Error ? error.message : String(error)
+}
+
+export function isMissingFFmpeg(error: string | undefined) {
+  return !!error && error.includes('[FFMPEG_MISSING]')
+}
+
+export function displayError(error: string) {
+  return error.replace('[FFMPEG_MISSING] ', '')
+}
+
+export function openRuntimeDependencySettings() {
+  window.dispatchEvent(new CustomEvent('ci-trainer:open-runtime-settings'))
 }
 
 const byteUnits = ['B', 'KB', 'MB', 'GB', 'TB']
