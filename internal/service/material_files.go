@@ -24,22 +24,7 @@ const (
 )
 
 func (s *MaterialService) openMaterialRoot() (*os.Root, error) {
-	data, err := os.OpenRoot(s.w.root)
-	if err != nil {
-		return nil, err
-	}
-	defer data.Close()
-	if err := data.Mkdir(materialDirectory, 0700); err != nil && !errors.Is(err, os.ErrExist) {
-		return nil, err
-	}
-	info, err := data.Lstat(materialDirectory)
-	if err != nil {
-		return nil, err
-	}
-	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		return nil, errors.New("本机素材目录不是有效的应用目录")
-	}
-	return data.OpenRoot(materialDirectory)
+	return s.w.openLibraryRoot()
 }
 
 func (s *MaterialService) ImportMaterial(path, folderID string) (model.Material, error) {
@@ -54,6 +39,9 @@ func (s *MaterialService) ImportMaterial(path, folderID string) (model.Material,
 	if extension == "" || !strings.Contains(";"+mediaPatterns+";", ";*"+extension+";") {
 		return model.Material{}, errors.New("不支持该文件格式。请选择 MP3、WAV、M4A、FLAC、MP4、MKV 或 WebM 等音视频文件")
 	}
+	// The stage, probe, rename and database commit must use the same library.
+	s.w.files.Lock()
+	defer s.w.files.Unlock()
 	if err := requireActiveMaterialFolder(s.w.ctx, s.w.db, folderID); err != nil {
 		return model.Material{}, err
 	}
@@ -76,8 +64,12 @@ func (s *MaterialService) ImportMaterial(path, folderID string) (model.Material,
 	if err != nil {
 		return model.Material{}, err
 	}
+	storedPath, err := s.w.ResolveMaterialAbsPath(storedName)
+	if err != nil {
+		return model.Material{}, err
+	}
 	item := model.Material{
-		ID: id, Name: filepath.Base(path), MediaPath: filepath.Join(files.Name(), storedName), MediaType: info.Type,
+		ID: id, Name: filepath.Base(path), MediaPath: storedPath, MediaType: info.Type,
 		DurationMs: info.DurationMs, SizeBytes: size, FolderID: folderID, CreatedAt: time.Now().UTC(),
 	}
 	if err := s.commitMaterialImport(files, stagedName, storedName, item); err != nil {
@@ -120,8 +112,6 @@ func copyMaterial(ctx context.Context, path string, files *os.Root, stagedName s
 }
 
 func (s *MaterialService) commitMaterialImport(files *os.Root, stagedName, storedName string, item model.Material) error {
-	s.w.files.Lock()
-	defer s.w.files.Unlock()
 	ctx := s.w.ctx
 	tx, err := s.w.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -131,8 +121,8 @@ func (s *MaterialService) commitMaterialImport(files *os.Root, stagedName, store
 	if err := requireActiveMaterialFolder(ctx, tx, item.FolderID); err != nil {
 		return err
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO materials (id,name,media_path,media_type,duration_ms,size_bytes,folder_id,created_at)
-		VALUES (?,?,?,?,?,?,?,?)`, item.ID, item.Name, item.MediaPath, item.MediaType, item.DurationMs, item.SizeBytes, item.FolderID, item.CreatedAt)
+	_, err = tx.ExecContext(ctx, `INSERT INTO materials (id,name,stored_path,media_type,duration_ms,size_bytes,folder_id,created_at)
+		VALUES (?,?,?,?,?,?,?,?)`, item.ID, item.Name, storedName, item.MediaType, item.DurationMs, item.SizeBytes, item.FolderID, item.CreatedAt)
 	if err != nil {
 		return err
 	}
@@ -241,7 +231,7 @@ func (s *MaterialService) autoCleanExpiredTrash(now time.Time) error {
 type purgedMaterial struct{ id, path string }
 
 func deleteMaterialRows(ctx context.Context, tx *sql.Tx, condition string, args ...any) ([]purgedMaterial, error) {
-	rows, err := tx.QueryContext(ctx, `DELETE FROM materials WHERE `+condition+` RETURNING id,media_path`, args...)
+	rows, err := tx.QueryContext(ctx, `DELETE FROM materials WHERE `+condition+` RETURNING id,stored_path`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -262,6 +252,8 @@ func deleteMaterialRows(ctx context.Context, tx *sql.Tx, condition string, args 
 func (s *MaterialService) purgeMaterials(removeRows func(context.Context, *sql.Tx) ([]purgedMaterial, error)) (bool, error) {
 	s.w.files.Lock()
 	defer s.w.files.Unlock()
+	s.w.libraryRead.Lock()
+	defer s.w.libraryRead.Unlock()
 	files, err := s.openMaterialRoot()
 	if err != nil {
 		return false, err
@@ -290,9 +282,12 @@ func (s *MaterialService) stageMaterialDeletes(ctx context.Context, files *os.Ro
 	}
 	var staged []string
 	for _, item := range items {
-		name := managedMaterialName(files, item.path)
-		if name == "" {
+		if item.path == "" {
 			continue // Legacy external references do not own a file in the library.
+		}
+		name := managedMaterialName(item.path)
+		if name == "" {
+			return staged, errors.New("待删除的素材路径无效")
 		}
 		info, err := materialFileInfo(files, name)
 		if errors.Is(err, os.ErrNotExist) {
@@ -305,7 +300,7 @@ func (s *MaterialService) stageMaterialDeletes(ctx context.Context, files *os.Ro
 			return staged, fmt.Errorf("待删除的素材文件无效: %s", name)
 		}
 		var stillUsed bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM materials WHERE media_path=?)`, item.path).Scan(&stillUsed); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM materials WHERE stored_path=?)`, item.path).Scan(&stillUsed); err != nil {
 			return staged, err
 		}
 		if stillUsed {
@@ -318,18 +313,6 @@ func (s *MaterialService) stageMaterialDeletes(ctx context.Context, files *os.Ro
 		staged = append(staged, pending)
 	}
 	return staged, tx.Commit()
-}
-
-func managedMaterialName(files *os.Root, path string) string {
-	if !filepath.IsAbs(path) {
-		return ""
-	}
-	name, err := filepath.Rel(files.Name(), path)
-	if err != nil || !filepath.IsLocal(name) || name == "." ||
-		strings.HasPrefix(name, materialDelete) || strings.HasPrefix(name, materialImport) {
-		return ""
-	}
-	return name
 }
 
 func materialFileInfo(files *os.Root, name string) (os.FileInfo, error) {
@@ -394,14 +377,14 @@ func reconcileMaterialDelete(ctx context.Context, tx *sql.Tx, files *os.Root, pe
 	}
 	id := strings.TrimPrefix(pending, materialDelete)
 	var path string
-	err = tx.QueryRowContext(ctx, `SELECT media_path FROM materials WHERE id=?`, id).Scan(&path)
+	err = tx.QueryRowContext(ctx, `SELECT stored_path FROM materials WHERE id=?`, id).Scan(&path)
 	if errors.Is(err, sql.ErrNoRows) {
 		return files.Remove(pending)
 	}
 	if err != nil {
 		return err
 	}
-	name := managedMaterialName(files, path)
+	name := managedMaterialName(path)
 	if name == "" {
 		return errors.New("无法将素材恢复到本机素材目录")
 	}

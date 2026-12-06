@@ -5,7 +5,7 @@ import "time"
 type Material struct {
 	ID         string     `json:"id" db:"id"`
 	Name       string     `json:"name" db:"name"`
-	MediaPath  string     `json:"mediaPath" db:"media_path"`
+	MediaPath  string     `json:"mediaPath"`
 	MediaType  string     `json:"mediaType" db:"media_type"`
 	DurationMs int64      `json:"durationMs" db:"duration_ms"`
 	SizeBytes  int64      `json:"sizeBytes" db:"size_bytes"`

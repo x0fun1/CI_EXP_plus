@@ -10,8 +10,10 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"ci-trainer/internal/config"
 	"ci-trainer/internal/db"
 	"github.com/google/uuid"
 	"github.com/wailsapp/wails/v2/pkg/runtime"
@@ -19,48 +21,69 @@ import (
 
 // Workspace owns the database and the files managed by one application instance.
 type Workspace struct {
-	root         string
-	db           *sql.DB
-	ctx          context.Context
-	wails        context.Context
-	cancel       context.CancelFunc
-	files        sync.Mutex
-	key          sync.Mutex
-	startup      sync.Mutex
-	trashCleanup sync.WaitGroup
-	models       *ASRModelManager
-	review       *ReviewService
-	mediaBase    string
-	mediaServer  *http.Server
+	root             string
+	paths            *config.Paths
+	db               *sql.DB
+	ctx              context.Context
+	wails            context.Context
+	cancel           context.CancelFunc
+	files            sync.Mutex
+	libraryRead      sync.RWMutex
+	libraryMigrating atomic.Bool
+	key              sync.Mutex
+	startup          sync.Mutex
+	trashCleanup     sync.WaitGroup
+	models           *ASRModelManager
+	review           *ReviewService
+	mediaBase        string
+	mediaServer      *http.Server
 }
 
 func OpenWorkspace(root string) (*Workspace, error) {
 	if root == "" {
 		root = os.Getenv("CI_TRAINER_DATA_DIR")
 	}
+	var executable, legacyRoot string
 	if root == "" {
-		config, err := os.UserConfigDir()
+		var err error
+		executable, err = os.Executable()
 		if err != nil {
 			return nil, err
 		}
-		root = filepath.Join(config, "CITrainer")
+		// Read the old location only to import a previous installation. All
+		// writes, including cache and model files, go to the portable layout.
+		if previous, err := os.UserConfigDir(); err == nil {
+			legacyRoot = filepath.Join(previous, "CITrainer")
+		}
 	}
-	root, err := filepath.Abs(root)
+	paths, err := config.FromExecutable(executable, root)
 	if err != nil {
 		return nil, err
 	}
-	for _, dir := range []string{root, filepath.Join(root, "sessions")} {
-		if err := os.MkdirAll(dir, 0700); err != nil {
-			return nil, err
-		}
-	}
+	return openWorkspacePaths(paths, legacyRoot)
+}
+
+func openWorkspacePaths(paths *config.Paths, legacyRoot string) (*Workspace, error) {
 	ctx, cancel := context.WithCancel(context.Background())
-	conn, err := db.Open(ctx, filepath.Join(root, "data.db"))
-	if err != nil {
+	if err := importLegacyWorkspace(ctx, paths, legacyRoot); err != nil {
 		cancel()
 		return nil, err
 	}
-	w := &Workspace{root: root, db: conn, ctx: ctx, cancel: cancel}
+	if err := paths.Initialize(); err != nil {
+		cancel()
+		return nil, err
+	}
+	conn, err := db.Open(ctx, filepath.Join(paths.DataDir, "data.db"))
+	if err != nil {
+		cancel()
+		return nil, fmt.Errorf("无法打开便携数据库 %s: %w", paths.DataDir, err)
+	}
+	w := &Workspace{root: paths.DataDir, paths: paths, db: conn, ctx: ctx, cancel: cancel}
+	if err := w.normalizeStoredPaths(ctx, legacyRoot); err != nil {
+		cancel()
+		conn.Close()
+		return nil, fmt.Errorf("升级本地素材与练习路径: %w", err)
+	}
 	w.models = NewASRModelManager(w)
 	w.review = NewReviewService(w)
 	return w, nil
@@ -68,6 +91,32 @@ func OpenWorkspace(root string) (*Workspace, error) {
 
 func (w *Workspace) ASRModels() *ASRModelManager { return w.models }
 func (w *Workspace) Reviews() *ReviewService     { return w.review }
+func (w *Workspace) DataDir() string             { return w.paths.DataDir }
+func (w *Workspace) IsLibraryMigrating() bool    { return w.libraryMigrating.Load() }
+
+func (w *Workspace) ResolveMaterialAbsPath(storedPath string) (string, error) {
+	local, err := filepath.Localize(storedPath)
+	if err != nil || local == "." {
+		return "", errors.New("素材相对路径无效")
+	}
+	configured := w.paths.LibraryDir()
+	library, err := filepath.EvalSymlinks(configured)
+	if err != nil {
+		return "", fmt.Errorf("读取素材库目录: %w", err)
+	}
+	path := filepath.Join(configured, local)
+	resolved, err := filepath.EvalSymlinks(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return path, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if !config.Within(library, resolved) {
+		return "", errors.New("素材路径指向素材库外部")
+	}
+	return path, nil
+}
 
 func (w *Workspace) Start(ctx context.Context) {
 	w.startup.Lock()

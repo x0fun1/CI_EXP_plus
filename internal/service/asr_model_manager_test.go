@@ -83,8 +83,8 @@ func TestASRInstallSelectAndDeleteModels(t *testing.T) {
 	if _, _, err := m.acquireActive(); !errors.Is(err, errNoActiveASRModel) {
 		t.Fatalf("new workspace active selection: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(m.w.root, "models")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("read-only model discovery created a directory: %v", err)
+	if entries, err := os.ReadDir(filepath.Join(m.w.root, "models")); err != nil || len(entries) != 0 {
+		t.Fatalf("portable models directory should start empty: %v, %v", entries, err)
 	}
 	if err := m.DownloadAndEnableASRModel(pkg.ID, "default"); err != nil {
 		t.Fatal(err)

@@ -24,12 +24,18 @@ func (s *ExportService) ExportAudio(sessionID, format string) (string, error) {
 	if format != "mp3" && format != "wav" {
 		return "", errors.New("音频导出格式必须为 MP3 或 WAV")
 	}
-	session, segments, err := s.material(sessionID)
+	session, _, err := s.material(sessionID)
 	if err != nil {
 		return "", err
 	}
 	dest, err := s.pickDestination(session.Title+"-译文", format, "导出完整译文音频")
 	if err != nil || dest == "" {
+		return "", err
+	}
+	s.w.files.Lock()
+	defer s.w.files.Unlock()
+	session, segments, err := s.material(sessionID)
+	if err != nil {
 		return "", err
 	}
 	if err := s.checkDestination(dest, session, segments); err != nil {
@@ -89,12 +95,18 @@ func (s *ExportService) writeMergedAudio(dest string, session model.Session, seg
 }
 
 func (s *ExportService) ExportMarkdown(sessionID string) (string, error) {
-	session, segments, err := s.material(sessionID)
+	session, _, err := s.material(sessionID)
 	if err != nil {
 		return "", err
 	}
 	dest, err := s.pickDestination(session.Title+"-复盘", "md", "导出 Markdown 复盘报告")
 	if err != nil || dest == "" {
+		return "", err
+	}
+	s.w.files.Lock()
+	defer s.w.files.Unlock()
+	session, segments, err := s.material(sessionID)
+	if err != nil {
 		return "", err
 	}
 	if err := s.checkDestination(dest, session, segments); err != nil {
@@ -115,7 +127,10 @@ func (s *ExportService) material(id string) (model.Session, []model.Segment, err
 	if err == nil && len(segments) == 0 {
 		err = errors.New("此练习没有可导出的片段")
 	}
-	return session, segments, err
+	for i := range segments {
+		segments[i] = s.w.withSegmentPaths(segments[i])
+	}
+	return s.w.withSessionPaths(session), segments, err
 }
 
 func (s *ExportService) pickDestination(title, ext, dialogTitle string) (string, error) {
@@ -142,12 +157,14 @@ func (s *ExportService) checkDestination(dest string, session model.Session, seg
 	if err != nil {
 		return err
 	}
-	root, err := filepath.EvalSymlinks(s.w.root)
-	if err != nil {
-		return err
-	}
-	if relative, err := filepath.Rel(root, dir); err == nil && filepath.IsLocal(relative) {
-		return errors.New("请选择应用数据目录之外的导出位置")
+	for _, protected := range []string{s.w.root, s.w.paths.LibraryDir()} {
+		root, err := filepath.EvalSymlinks(protected)
+		if err != nil {
+			return err
+		}
+		if _, inside := pathWithin(root, dir); inside {
+			return errors.New("请选择应用数据和素材库目录之外的导出位置")
+		}
 	}
 	final := filepath.Join(dir, filepath.Base(dest))
 	if _, err := os.Lstat(final); err == nil {
@@ -172,11 +189,12 @@ func (s *ExportService) writeAudio(dest, format string, segments []model.Segment
 	var manifest strings.Builder
 	manifest.WriteString("ffconcat version 1.0\n")
 	for _, segment := range segments {
-		path := filepath.ToSlash(segment.TargetAudioPath)
-		if !filepath.IsAbs(segment.TargetAudioPath) || strings.ContainsAny(path, "\r\n") {
+		absolute := s.w.recordingPath(segment)
+		path := filepath.ToSlash(absolute)
+		if absolute == "" || strings.ContainsAny(path, "\r\n") {
 			return fmt.Errorf("片段 %d 的录音路径无效", segment.SeqIndex)
 		}
-		if stat, err := os.Stat(segment.TargetAudioPath); err != nil || !stat.Mode().IsRegular() {
+		if stat, err := os.Stat(absolute); err != nil || !stat.Mode().IsRegular() {
 			return fmt.Errorf("找不到片段 %d 的录音文件", segment.SeqIndex)
 		}
 		fmt.Fprintf(&manifest, "file '%s'\n", strings.ReplaceAll("file:"+path, "'", "'\\''"))
@@ -216,8 +234,12 @@ func (s *ExportService) writeAudio(dest, format string, segments []model.Segment
 func markdownReport(session model.Session, segments []model.Segment) string {
 	var out strings.Builder
 	fmt.Fprintf(&out, "# %s · 交传复盘\n\n", markdownLine(session.Title))
+	name := session.Title
+	if session.MediaPath != "" {
+		name = filepath.Base(session.MediaPath)
+	}
 	fmt.Fprintf(&out, "- 素材：%s\n- 原声时长：%s\n- 练习日期：%s\n- 分段数：%d\n\n",
-		markdownLine(filepath.Base(session.MediaPath)), timestamp(session.DurationMs), session.CreatedAt.Local().Format("2006-01-02 15:04"), len(segments))
+		markdownLine(name), timestamp(session.DurationMs), session.CreatedAt.Local().Format("2006-01-02 15:04"), len(segments))
 	for _, segment := range segments {
 		fmt.Fprintf(&out, "## 片段 %02d\n\n### 原文（%s – %s）\n\n", segment.SeqIndex, timestamp(segment.SourceStartMs), timestamp(segment.SourceEndMs))
 		writeTranscript(&out, segment.SourceText, segment.ASRStatus)

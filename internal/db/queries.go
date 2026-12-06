@@ -16,7 +16,10 @@ type Reader interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }
 
-const sessionColumns = `id,title,media_path,media_type,duration_ms,status,created_at,updated_at,material_id,merged_audio_path`
+const sessionColumns = `s.id,s.title,
+	CASE WHEN s.material_id='' THEN s.media_path ELSE COALESCE(NULLIF(m.stored_path,''),m.legacy_external_path,'') END,
+	s.media_type,s.duration_ms,s.status,s.created_at,s.updated_at,s.material_id,s.merged_audio_path`
+const sessionTables = ` FROM sessions s LEFT JOIN materials m ON m.id=s.material_id`
 const segmentColumns = `id,session_id,seq_index,source_start_ms,source_end_ms,
 	COALESCE(source_text,''),COALESCE(target_audio_path,''),COALESCE(target_duration_ms,0),
 	COALESCE(target_text,''),asr_status,COALESCE(ai_feedback_json,''),created_at,
@@ -32,14 +35,13 @@ func sessionFields(v *model.Session) []any {
 
 func Session(ctx context.Context, q Reader, id string) (model.Session, error) {
 	var s model.Session
-	err := q.QueryRowContext(ctx, `SELECT `+sessionColumns+` FROM sessions WHERE id=?`, id).Scan(sessionFields(&s)...)
+	err := q.QueryRowContext(ctx, `SELECT `+sessionColumns+sessionTables+` WHERE s.id=?`, id).Scan(sessionFields(&s)...)
 	return s, err
 }
 
 func Sessions(ctx context.Context, q Reader) ([]model.SessionSummary, error) {
 	rows, err := q.QueryContext(ctx, `SELECT `+sessionColumns+`,
-		(SELECT COUNT(*) FROM segments WHERE session_id=sessions.id)
-		FROM sessions ORDER BY updated_at DESC, rowid DESC`)
+		(SELECT COUNT(*) FROM segments WHERE session_id=s.id)`+sessionTables+` ORDER BY s.updated_at DESC,s.rowid DESC`)
 	if err != nil {
 		return nil, err
 	}

@@ -29,7 +29,7 @@ Name "${INFO_PRODUCTNAME}"
     OutFile "$%CI_TRAINER_NSIS_INSTALLER%"
 !endif
 !if "${REQUEST_EXECUTION_LEVEL}" == "user"
-    InstallDir "$LOCALAPPDATA\Programs\${INFO_PRODUCTNAME}"
+    InstallDir "$PROFILE\CITrainer"
 !else
     InstallDir "$PROGRAMFILES64\${INFO_COMPANYNAME}\${INFO_PRODUCTNAME}"
 !endif

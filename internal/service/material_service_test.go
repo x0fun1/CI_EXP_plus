@@ -39,7 +39,7 @@ func TestMaterialLibraryLifecycle(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if filepath.Dir(item.MediaPath) != filepath.Join(w.root, materialDirectory) || filepath.Ext(item.MediaPath) != ".wav" ||
+		if filepath.Dir(item.MediaPath) != w.paths.LibraryDir() || filepath.Ext(item.MediaPath) != ".wav" ||
 			item.Name != "示例原声.WAV" || item.DurationMs != 200 || item.FolderID != folderID {
 			t.Fatalf("bad import result: %+v", item)
 		}
@@ -152,14 +152,15 @@ func TestMaterialPurgeRecoversStagedFilesAndPreservesExternalReferences(t *testi
 	if err := os.WriteFile(path, content, 0600); err != nil {
 		t.Fatal(err)
 	}
-	save := func(id, storedPath string) {
+	save := func(id, storedPath, externalPath string) {
 		t.Helper()
-		_, err := w.db.Exec(`INSERT INTO materials (id,name,media_path,media_type,duration_ms,size_bytes,is_deleted) VALUES (?,'sample',?,'audio',100,11,1)`, id, storedPath)
+		_, err := w.db.Exec(`INSERT INTO materials (id,name,stored_path,legacy_external_path,media_type,duration_ms,size_bytes,is_deleted)
+			VALUES (?,'sample',?,?,'audio',100,11,1)`, id, storedPath, externalPath)
 		if err != nil {
 			t.Fatal(err)
 		}
 	}
-	save(id, path)
+	save(id, name, "")
 	staged := materialDelete + id
 	if err := files.Rename(name, staged); err != nil {
 		t.Fatal(err)
@@ -185,7 +186,7 @@ func TestMaterialPurgeRecoversStagedFilesAndPreservesExternalReferences(t *testi
 		t.Fatal(err)
 	}
 	legacyID := uuid.NewString()
-	save(legacyID, outside)
+	save(legacyID, "", outside)
 	if err := lib.PermanentDeleteMaterial(legacyID); err != nil {
 		t.Fatal(err)
 	}
@@ -200,7 +201,7 @@ func TestMaterialPurgeRecoversStagedFilesAndPreservesExternalReferences(t *testi
 		t.Fatal(err)
 	}
 	nestedID := uuid.NewString()
-	save(nestedID, nested)
+	save(nestedID, "library copy/sample.wav", "")
 	if err := lib.PermanentDeleteMaterial(nestedID); err != nil {
 		t.Fatal(err)
 	}

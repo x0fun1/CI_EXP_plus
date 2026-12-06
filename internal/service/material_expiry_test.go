@@ -38,7 +38,7 @@ func TestMaterialTrashExpiryRetainsYoungerItems(t *testing.T) {
 	youngerFolder := makeFolder("recent folder", true, stillRecent)
 	activeFolder := makeFolder("library", false, justExpired)
 
-	directory := filepath.Join(w.root, materialDirectory)
+	directory := w.paths.LibraryDir()
 	if err := os.MkdirAll(directory, 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -48,9 +48,13 @@ func TestMaterialTrashExpiryRetainsYoungerItems(t *testing.T) {
 			t.Fatal(err)
 		}
 		id := uuid.NewString()
+		stored, external := "", path
+		if relative, ok := pathWithin(directory, path); ok {
+			stored, external = filepath.ToSlash(relative), ""
+		}
 		if _, err := w.db.Exec(`INSERT INTO materials
-			(id,name,media_path,media_type,duration_ms,size_bytes,folder_id,is_deleted,deleted_at,deleted_with_folder)
-			VALUES (?,?,?,'audio',100,?,?,?,?,?)`, id, filepath.Base(path), path, len(content), folderID, deleted, deletedAt, grouped); err != nil {
+			(id,name,stored_path,legacy_external_path,media_type,duration_ms,size_bytes,folder_id,is_deleted,deleted_at,deleted_with_folder)
+			VALUES (?,?,?,?,'audio',100,?,?,?,?,?)`, id, filepath.Base(path), stored, external, len(content), folderID, deleted, deletedAt, grouped); err != nil {
 			t.Fatal(err)
 		}
 		return id

@@ -17,7 +17,7 @@ type MaterialService struct{ w *Workspace }
 
 func NewMaterialService(w *Workspace) *MaterialService { return &MaterialService{w: w} }
 
-const materialSelect = `SELECT m.id,m.name,m.media_path,m.media_type,m.duration_ms,m.size_bytes,
+const materialSelect = `SELECT m.id,m.name,COALESCE(NULLIF(m.stored_path,''),m.legacy_external_path),m.media_type,m.duration_ms,m.size_bytes,
 	COALESCE(m.folder_id,''),COALESCE(m.is_deleted,0),m.deleted_at,m.created_at FROM materials m`
 
 const folderSelect = `SELECT f.id,f.name,COALESCE(f.is_deleted,0),f.deleted_at,f.created_at,
@@ -188,7 +188,19 @@ func (s *MaterialService) ListMaterialsAndFolders(folderID string) (model.Materi
 	if err != nil {
 		return model.MaterialListing{}, err
 	}
-	return out, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return model.MaterialListing{}, err
+	}
+	s.resolveMaterialListingPaths(out.Materials)
+	return out, nil
+}
+
+func (s *MaterialService) resolveMaterialListingPaths(items []model.Material) {
+	s.w.libraryRead.RLock()
+	defer s.w.libraryRead.RUnlock()
+	for i := range items {
+		items[i].MediaPath, _ = s.w.materialMediaPath(items[i].MediaPath)
+	}
 }
 
 func (s *MaterialService) MoveMaterialToFolder(materialID, targetFolderID string) error {
@@ -261,7 +273,11 @@ func (s *MaterialService) ListTrash() (model.MaterialTrash, error) {
 	if err != nil {
 		return model.MaterialTrash{}, err
 	}
-	return model.MaterialTrash{Folders: folders, Materials: materials}, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return model.MaterialTrash{}, err
+	}
+	s.resolveMaterialListingPaths(materials)
+	return model.MaterialTrash{Folders: folders, Materials: materials}, nil
 }
 
 func (s *MaterialService) RestoreMaterial(id string) error {

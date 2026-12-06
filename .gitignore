@@ -10,6 +10,8 @@
 *.syso
 
 # Local application data and test output
+/data/
+/library/
 materials/
 sessions/
 models/

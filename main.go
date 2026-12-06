@@ -3,10 +3,12 @@ package main
 import (
 	"ci-trainer/internal/asr"
 	"ci-trainer/internal/service"
+	"context"
 	"embed"
 	"fmt"
 	"io/fs"
 	"os"
+	"path/filepath"
 
 	"github.com/wailsapp/wails/v2"
 	"github.com/wailsapp/wails/v2/pkg/options"
@@ -27,6 +29,9 @@ func main() {
 	}
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
+		if os.Getenv("CI_TRAINER_DATA_DIR") == "" {
+			showStartupError(err)
+		}
 		os.Exit(1)
 	}
 }
@@ -49,12 +54,14 @@ func run() error {
 		BackgroundColour: options.NewRGB(2, 6, 23), AssetServer: &assetserver.Options{Assets: assets},
 		DragAndDrop:        &options.DragAndDrop{EnableFileDrop: true},
 		SingleInstanceLock: &options.SingleInstanceLock{UniqueId: "B75D98DC-E3A5-4393-BD6B-C27E25E01170"},
-		Windows:            &windows.Options{Theme: windows.Dark},
-		OnStartup:          workspace.Start,
+		Windows: &windows.Options{Theme: windows.Dark,
+			WebviewUserDataPath: filepath.Join(workspace.DataDir(), "webview")},
+		OnStartup:     workspace.Start,
+		OnBeforeClose: func(context.Context) bool { return workspace.IsLibraryMigrating() },
 		Bind: []any{
 			service.NewSessionService(workspace), service.NewMaterialService(workspace), service.NewSegmentService(workspace), service.NewConfigService(workspace),
 			service.NewLLMService(workspace), service.NewExportService(workspace),
-			workspace.ASRModels(), workspace.Reviews(),
+			workspace.ASRModels(), workspace.Reviews(), service.NewStorageService(workspace),
 		},
 	})
 }

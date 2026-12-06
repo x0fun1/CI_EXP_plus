@@ -1,15 +1,17 @@
 <script setup lang="ts">
 import { nextTick, onMounted, ref } from 'vue'
-import { BookOpenText, CheckCircle2, Cpu, Eye, EyeOff, LoaderCircle, Plus, Save, Server, Trash2, TriangleAlert } from 'lucide-vue-next'
+import { BookOpenText, CheckCircle2, Cpu, Eye, EyeOff, HardDrive, LoaderCircle, Plus, Save, Server, Trash2, TriangleAlert } from 'lucide-vue-next'
 import { errorText, protocolLabel, services, type LLMProfile, type PromptTemplate, type Protocol } from '../api'
 import ASRModels from '../components/ASRModels.vue'
+import StorageSettings from '../components/StorageSettings.vue'
 
-type Tab = 'asr' | 'profiles' | 'prompts'
+type Tab = 'asr' | 'profiles' | 'prompts' | 'storage'
 const props = defineProps<{ initialTab: Tab }>()
 const tabs = [
   { id: 'asr', title: '本地语音识别', icon: Cpu },
   { id: 'profiles', title: '大语言模型', icon: Server },
   { id: 'prompts', title: '提示词模板', icon: BookOpenText },
+  { id: 'storage', title: '存储与路径管理', icon: HardDrive },
 ] as const
 const defaultURL: Record<Protocol, string> = {
   openai: 'https://api.openai.com/v1', openai_responses: 'https://api.openai.com/v1',
@@ -156,15 +158,16 @@ onMounted(() => {
 
 <template>
   <div class="page-wrap">
-    <header class="mb-6"><h1 class="page-title">设置</h1><p class="muted mt-2">管理离线语音识别、诊断模型与提示词。</p></header>
+    <header class="mb-6"><h1 class="page-title">设置</h1><p class="muted mt-2">管理本地语音识别、诊断模型、提示词与存储位置。</p></header>
     <div class="grid items-start gap-5 md:grid-cols-[184px_minmax(0,1fr)]">
       <nav aria-label="设置菜单" class="surface grid gap-1 p-2">
         <button v-for="item in tabs" :key="item.id" type="button" class="settings-tab" :aria-current="item.id === tab ? 'page' : undefined" :disabled="!!busy" @click="changeTab(item.id)"><component :is="item.icon" :size="17" />{{ item.title }}</button>
       </nav>
       <div class="min-w-0 space-y-4">
-        <p v-if="error && tab !== 'asr'" class="notice-error" role="alert"><TriangleAlert :size="17" class="mt-0.5 shrink-0" />{{ error }}</p>
-        <div v-if="busy && tab !== 'asr'" class="notice-info" aria-live="polite"><LoaderCircle :size="17" class="mt-0.5 shrink-0 animate-spin" />{{ busy }}…</div>
+        <p v-if="error && (tab === 'profiles' || tab === 'prompts')" class="notice-error" role="alert"><TriangleAlert :size="17" class="mt-0.5 shrink-0" />{{ error }}</p>
+        <div v-if="busy && (tab === 'profiles' || tab === 'prompts')" class="notice-info" aria-live="polite"><LoaderCircle :size="17" class="mt-0.5 shrink-0 animate-spin" />{{ busy }}…</div>
         <ASRModels v-if="tab === 'asr'" />
+        <StorageSettings v-else-if="tab === 'storage'" />
 
         <template v-else-if="tab === 'profiles'">
           <p v-if="notice" class="notice-info" role="status"><CheckCircle2 :size="17" class="mt-0.5 shrink-0" />{{ notice }}</p>

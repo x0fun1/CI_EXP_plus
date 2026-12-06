@@ -44,28 +44,27 @@ func (w *Workspace) mediaHandler(token, host string) http.Handler {
 			http.NotFound(res, req)
 			return
 		}
-		var path string
+		var file *os.File
 		switch kind {
 		case "source", "preview":
 			session, err := db.Session(req.Context(), w.db, id)
 			if err == nil {
-				path = session.MediaPath
-				if kind == "preview" {
-					path = filepath.Join(w.sessionDir(id), previewName(session.MediaType))
+				// The path and open handle must refer to the same active library.
+				w.libraryRead.RLock()
+				if kind == "source" {
+					file, _ = w.openSessionSource(session)
+				} else if _, err := w.checkedSessionSource(session); err == nil {
+					file, _ = os.Open(filepath.Join(w.sessionDir(id), previewName(session.MediaType)))
 				}
+				w.libraryRead.RUnlock()
 			}
 		case "recording":
 			segment, err := db.Segment(req.Context(), w.db, id)
 			if err == nil {
-				path = segment.TargetAudioPath
+				file, _ = os.Open(w.recordingPath(segment))
 			}
 		}
-		if path == "" {
-			http.NotFound(res, req)
-			return
-		}
-		file, err := os.Open(path)
-		if err != nil {
+		if file == nil {
 			http.NotFound(res, req)
 			return
 		}
@@ -75,10 +74,11 @@ func (w *Workspace) mediaHandler(token, host string) http.Handler {
 			http.NotFound(res, req)
 			return
 		}
+		name := filepath.Base(file.Name())
 		res.Header().Set("Cache-Control", "no-cache")
 		res.Header().Set("X-Content-Type-Options", "nosniff")
-		res.Header().Set("Content-Type", mediaMIME(filepath.Ext(path)))
-		http.ServeContent(res, req, filepath.Base(path), stat.ModTime(), file)
+		res.Header().Set("Content-Type", mediaMIME(filepath.Ext(name)))
+		http.ServeContent(res, req, name, stat.ModTime(), file)
 	})
 	return mux
 }

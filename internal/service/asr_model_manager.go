@@ -2,7 +2,6 @@ package service
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -14,8 +13,6 @@ import (
 	"ci-trainer/internal/model"
 	"github.com/google/uuid"
 )
-
-const asrSelectionFile = "asr-models.json"
 
 var errNoActiveASRModel = errors.New("尚未启用本地语音识别模型")
 
@@ -34,10 +31,6 @@ type asrDownloadFile struct {
 	Contents                            []string
 }
 
-type asrSelection struct {
-	Active string `json:"active_asr_model"`
-}
-
 type asrInstallJob struct {
 	cancel   context.CancelFunc
 	progress model.ASRDownloadProgress
@@ -48,14 +41,12 @@ type ASRModelManager struct {
 	packages []asrPackage
 	client   *http.Client
 
-	mu            sync.Mutex
-	selection     asrSelection
-	selectionRead bool
-	jobs          map[string]*asrInstallJob
-	failed        map[string]string
-	inUse         map[string]int
-	closed        bool
-	wg            sync.WaitGroup
+	mu     sync.Mutex
+	jobs   map[string]*asrInstallJob
+	failed map[string]string
+	inUse  map[string]int
+	closed bool
+	wg     sync.WaitGroup
 }
 
 func NewASRModelManager(w *Workspace) *ASRModelManager {
@@ -88,36 +79,10 @@ func (m *ASRModelManager) findPackage(id string) (asrPackage, error) {
 	return asrPackage{}, errors.New("找不到此语音识别模型")
 }
 
-func (m *ASRModelManager) readSelectionLocked() error {
-	if m.selectionRead {
-		return nil
-	}
-	data, err := os.ReadFile(filepath.Join(m.w.root, asrSelectionFile))
-	if err == nil {
-		err = json.Unmarshal(data, &m.selection)
-	} else if errors.Is(err, os.ErrNotExist) {
-		err = nil
-	}
-	if err != nil {
-		return fmt.Errorf("读取语音识别模型设置: %w", err)
-	}
-	m.selectionRead = true
-	return nil
-}
-
 func (m *ASRModelManager) selectLocked(id string) error {
-	if m.selection.Active == id {
-		return nil
-	}
-	selection := asrSelection{Active: id}
-	data, err := json.MarshalIndent(selection, "", "  ")
-	if err != nil {
-		return err
-	}
-	if err := writeAtomic(filepath.Join(m.w.root, asrSelectionFile), data); err != nil {
+	if err := m.w.paths.SetActiveASRModel(id); err != nil {
 		return fmt.Errorf("保存语音识别模型设置: %w", err)
 	}
-	m.selection = selection
 	return nil
 }
 
@@ -188,7 +153,7 @@ func (m *ASRModelManager) infoLocked(pkg asrPackage) model.ASRModelInfo {
 	}
 	if exists, err := m.installed(pkg); exists {
 		info.Status = "ready"
-		info.IsActive = m.selection.Active == pkg.ID
+		info.IsActive = m.w.paths.ActiveASRModel() == pkg.ID
 	} else if message := m.failed[pkg.ID]; message != "" {
 		info.Status, info.ErrorMsg = "error", message
 	} else if err != nil {
@@ -200,9 +165,6 @@ func (m *ASRModelManager) infoLocked(pkg asrPackage) model.ASRModelInfo {
 func (m *ASRModelManager) ListASRModels() ([]model.ASRModelInfo, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if err := m.readSelectionLocked(); err != nil {
-		return nil, err
-	}
 	list := make([]model.ASRModelInfo, 0, len(m.packages))
 	for _, pkg := range m.packages {
 		list = append(list, m.infoLocked(pkg))
@@ -216,10 +178,7 @@ func (m *ASRModelManager) acquireActive() (model.ASRModelInfo, func(), error) {
 	if m.closed || m.w.ctx.Err() != nil {
 		return model.ASRModelInfo{}, nil, context.Canceled
 	}
-	if err := m.readSelectionLocked(); err != nil {
-		return model.ASRModelInfo{}, nil, err
-	}
-	pkg, err := m.findPackage(m.selection.Active)
+	pkg, err := m.findPackage(m.w.paths.ActiveASRModel())
 	if err != nil {
 		return model.ASRModelInfo{}, nil, errNoActiveASRModel
 	}
@@ -257,9 +216,6 @@ func (m *ASRModelManager) activateLocked(pkg asrPackage) (model.ASRModelInfo, er
 	if pkg.Unsupported != "" {
 		return model.ASRModelInfo{}, errors.New(pkg.Unsupported)
 	}
-	if err := m.readSelectionLocked(); err != nil {
-		return model.ASRModelInfo{}, err
-	}
 	info := m.infoLocked(pkg)
 	if info.Status != "ready" {
 		return model.ASRModelInfo{}, errors.New("请先完成此模型的安装")
@@ -290,10 +246,6 @@ func (m *ASRModelManager) DownloadAndEnableASRModel(id, mirror string) error {
 	if m.jobs[id] != nil || m.inUse[id] > 0 {
 		m.mu.Unlock()
 		return errors.New("此模型已有任务正在使用")
-	}
-	if err := m.readSelectionLocked(); err != nil {
-		m.mu.Unlock()
-		return err
 	}
 	if ready, _ := m.installed(pkg); ready {
 		info, err := m.activateLocked(pkg)
@@ -389,9 +341,6 @@ func (m *ASRModelManager) deleteLocked(pkg asrPackage) error {
 	if m.jobs[pkg.ID] != nil || m.inUse[pkg.ID] > 0 {
 		return errors.New("请等待使用此模型的任务完成后再删除")
 	}
-	if err := m.readSelectionLocked(); err != nil {
-		return err
-	}
 	models, err := m.openModels(false)
 	if errors.Is(err, os.ErrNotExist) {
 		return m.clearSelectionLocked(pkg.ID)
@@ -424,7 +373,7 @@ func (m *ASRModelManager) deleteLocked(pkg asrPackage) error {
 }
 
 func (m *ASRModelManager) clearSelectionLocked(id string) error {
-	if m.selection.Active == id {
+	if m.w.paths.ActiveASRModel() == id {
 		if err := m.selectLocked(""); err != nil {
 			return err
 		}

@@ -161,9 +161,10 @@ func assertRestartCues(t *testing.T, service *SegmentService, id string, want []
 func restartTestMaterial(t *testing.T, w *Workspace) model.Material {
 	t.Helper()
 	id := uuid.NewString()
-	path := filepath.Join(w.root, materialDirectory, id+".wav")
+	stored := id + ".wav"
+	path := filepath.Join(w.paths.LibraryDir(), stored)
 	writeRestartFixture(t, path, "managed source fixture")
-	if _, err := w.db.Exec(`INSERT INTO materials (id,name,media_path,media_type,duration_ms) VALUES (?,'fixture.wav',?,'audio',3000)`, id, path); err != nil {
+	if _, err := w.db.Exec(`INSERT INTO materials (id,name,stored_path,media_type,duration_ms) VALUES (?,'fixture.wav',?,'audio',3000)`, id, stored); err != nil {
 		t.Fatal(err)
 	}
 	return model.Material{ID: id, MediaPath: path}

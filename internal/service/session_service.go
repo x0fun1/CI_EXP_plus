@@ -58,7 +58,8 @@ func (s *SessionService) CreateSessionFromMaterial(materialID string) (model.Ses
 	if err != nil {
 		return model.Session{}, err
 	}
-	if info, err := os.Stat(material.MediaPath); err != nil || !info.Mode().IsRegular() {
+	path, err := s.w.checkedSessionSource(model.Session{MaterialID: material.ID, MediaPath: material.MediaPath})
+	if err != nil {
 		return model.Session{}, errors.New("无法读取此素材的本地文件，请重新导入")
 	}
 	var cues sql.NullString
@@ -70,7 +71,7 @@ func (s *SessionService) CreateSessionFromMaterial(materialID string) (model.Ses
 		title = material.Name
 	}
 	return createPracticeSession(ctx, tx, model.Session{
-		Title: title, MaterialID: material.ID, MediaPath: material.MediaPath, MediaType: material.MediaType, DurationMs: material.DurationMs,
+		Title: title, MaterialID: material.ID, MediaPath: path, MediaType: material.MediaType, DurationMs: material.DurationMs,
 	}, cues)
 }
 
@@ -97,8 +98,8 @@ func (s *SessionService) RestartPractice(sessionID string) (model.Session, error
 	unavailable := errors.New("原声文件已不在本机，无法重新练习")
 	if source.MaterialID != "" {
 		// A soft-deleted material still owns its file. Reading it does not restore it.
-		err := tx.QueryRowContext(ctx, `SELECT media_path,media_type,duration_ms,cue_points_json FROM materials WHERE id=?`, source.MaterialID).
-			Scan(&source.MediaPath, &source.MediaType, &source.DurationMs, &cues)
+		err := tx.QueryRowContext(ctx, `SELECT media_type,duration_ms,cue_points_json FROM materials WHERE id=?`, source.MaterialID).
+			Scan(&source.MediaType, &source.DurationMs, &cues)
 		if errors.Is(err, sql.ErrNoRows) {
 			return model.Session{}, errOriginalMaterialDeleted
 		}
@@ -106,14 +107,12 @@ func (s *SessionService) RestartPractice(sessionID string) (model.Session, error
 			return model.Session{}, err
 		}
 		unavailable = errOriginalMaterialDeleted
-	} else if s.w.isManagedSourcePath(source.MediaPath) {
+	}
+	source.MediaPath, err = s.w.checkedSessionSource(source)
+	if errors.Is(err, errOriginalMaterialDeleted) {
 		return model.Session{}, errOriginalMaterialDeleted
 	}
-	if !filepath.IsAbs(source.MediaPath) {
-		return model.Session{}, unavailable
-	}
-	info, err := os.Stat(source.MediaPath)
-	if errors.Is(err, os.ErrNotExist) || (err == nil && !info.Mode().IsRegular()) {
+	if errors.Is(err, os.ErrNotExist) {
 		return model.Session{}, unavailable
 	}
 	if err != nil {
@@ -128,30 +127,17 @@ func (s *SessionService) RestartPractice(sessionID string) (model.Session, error
 	return createPracticeSession(ctx, tx, source, cues)
 }
 
-func (w *Workspace) isManagedSourcePath(path string) bool {
-	library := filepath.Join(w.root, materialDirectory)
-	inside := func(dir, candidate string) bool {
-		rel, err := filepath.Rel(dir, candidate)
-		return err == nil && filepath.IsLocal(rel)
-	}
-	if inside(library, path) {
-		return true
-	}
-	resolvedLibrary, err := filepath.EvalSymlinks(library)
-	if err != nil {
-		return false
-	}
-	resolvedPath, err := filepath.EvalSymlinks(path)
-	return err == nil && inside(resolvedLibrary, resolvedPath)
-}
-
 func createPracticeSession(ctx context.Context, tx *sql.Tx, source model.Session, cues sql.NullString) (model.Session, error) {
 	if _, err := decodeCuePoints(cues); err != nil {
 		return model.Session{}, err
 	}
 	id := uuid.NewString()
+	storedSource := source.MediaPath
+	if source.MaterialID != "" {
+		storedSource = "" // The material identity, not its previous location, is durable.
+	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO sessions (id,title,media_path,media_type,duration_ms,material_id,cue_points_json)
-		VALUES (?,?,?,?,?,?,?)`, id, source.Title, source.MediaPath, source.MediaType, source.DurationMs, source.MaterialID, cues); err != nil {
+		VALUES (?,?,?,?,?,?,?)`, id, source.Title, storedSource, source.MediaType, source.DurationMs, source.MaterialID, cues); err != nil {
 		return model.Session{}, err
 	}
 	session, err := db.Session(ctx, tx, id)
@@ -161,27 +147,39 @@ func createPracticeSession(ctx context.Context, tx *sql.Tx, source model.Session
 	if err := tx.Commit(); err != nil {
 		return model.Session{}, err
 	}
+	session.MediaPath = source.MediaPath
 	return session, nil
 }
 
 func (s *SessionService) GetSession(id string) (model.Session, error) {
 	session, err := db.Session(s.w.ctx, s.w.db, id)
-	return session, missing(err, "练习")
+	if err != nil {
+		return session, missing(err, "练习")
+	}
+	s.w.libraryRead.RLock()
+	defer s.w.libraryRead.RUnlock()
+	return s.w.withSessionPaths(session), nil
 }
 
 func (s *SessionService) SourceURL(id string) (string, error) {
 	if !validID(id) {
 		return "", errors.New("练习编号无效")
 	}
-	session, err := s.GetSession(id)
+	session, err := db.Session(s.w.ctx, s.w.db, id)
 	if err != nil {
-		return "", err
+		return "", missing(err, "练习")
 	}
-	original, err := os.Stat(session.MediaPath)
-	if errors.Is(err, os.ErrNotExist) {
+	s.w.libraryRead.RLock()
+	defer s.w.libraryRead.RUnlock()
+	path, err := s.w.checkedSessionSource(session)
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, errOriginalMaterialDeleted) {
 		return "", errors.New("原声文件已不在本机。可以在复盘中回听已保存的译文。")
 	}
-	if err != nil || !original.Mode().IsRegular() {
+	if err != nil {
+		return "", errors.New("无法读取原声文件")
+	}
+	original, err := os.Stat(path)
+	if err != nil {
 		return "", errors.New("无法读取原声文件")
 	}
 	if cached, err := os.Stat(filepath.Join(s.w.sessionDir(id), previewName(session.MediaType))); err == nil && cached.Size() > 0 && !original.ModTime().After(cached.ModTime()) {
@@ -191,7 +189,16 @@ func (s *SessionService) SourceURL(id string) (string, error) {
 }
 
 func (s *SessionService) ListSessions() ([]model.SessionSummary, error) {
-	return db.Sessions(s.w.ctx, s.w.db)
+	sessions, err := db.Sessions(s.w.ctx, s.w.db)
+	if err != nil {
+		return nil, err
+	}
+	s.w.libraryRead.RLock()
+	defer s.w.libraryRead.RUnlock()
+	for i := range sessions {
+		sessions[i].Session = s.w.withSessionPaths(sessions[i].Session)
+	}
+	return sessions, nil
 }
 
 func (s *SessionService) FinishSession(id string) (model.Session, error) {
@@ -225,13 +232,19 @@ func (s *SessionService) DeleteSession(id string) error {
 }
 
 func (s *SessionService) Waveform(id string) ([]float32, error) {
-	session, err := s.GetSession(id)
+	session, err := db.Session(s.w.ctx, s.w.db, id)
 	if err != nil {
-		return nil, err
+		return nil, missing(err, "练习")
 	}
 	ctx, cancel := context.WithTimeout(s.w.ctx, 15*time.Minute)
 	defer cancel()
-	return media.Peaks(ctx, session.MediaPath, session.DurationMs, 4000)
+	s.w.libraryRead.RLock()
+	defer s.w.libraryRead.RUnlock()
+	path, err := s.w.checkedSessionSource(session)
+	if err != nil {
+		return nil, fmt.Errorf("无法读取原声文件: %w", err)
+	}
+	return media.Peaks(ctx, path, session.DurationMs, 4000)
 }
 
 func (s *SessionService) CompatibleSource(id string) (string, error) {
@@ -246,16 +259,45 @@ func (s *SessionService) CompatibleSource(id string) (string, error) {
 	case <-ctx.Done():
 		return "", ctx.Err()
 	}
-	session, err := s.GetSession(id)
+	session, err := db.Session(ctx, s.w.db, id)
 	if err != nil {
-		return "", err
+		return "", missing(err, "练习")
 	}
 	name := previewName(session.MediaType)
 	dir := s.w.sessionDir(id)
 	destination := filepath.Join(dir, name)
+	staged, err := s.stageCompatibleSource(ctx, session, destination)
+	if err != nil {
+		return "", err
+	}
+	if staged == "" {
+		return s.w.mediaURL("preview", id), nil
+	}
+	defer os.Remove(staged)
+	s.w.files.Lock()
+	defer s.w.files.Unlock()
+	if _, err := db.Session(ctx, s.w.db, id); err != nil {
+		return "", missing(err, "练习")
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return "", err
+	}
+	if err := os.Rename(staged, destination); err != nil {
+		return "", err
+	}
+	return s.w.mediaURL("preview", id), nil
+}
+
+func (s *SessionService) stageCompatibleSource(ctx context.Context, session model.Session, destination string) (string, error) {
+	s.w.libraryRead.RLock()
+	defer s.w.libraryRead.RUnlock()
+	path, err := s.w.checkedSessionSource(session)
+	if err != nil {
+		return "", fmt.Errorf("无法读取原声文件: %w", err)
+	}
 	if cached, err := os.Stat(destination); err == nil && cached.Size() > 0 {
-		if original, err := os.Stat(session.MediaPath); err == nil && !original.ModTime().After(cached.ModTime()) {
-			return s.w.mediaURL("preview", id), nil
+		if original, err := os.Stat(path); err == nil && !original.ModTime().After(cached.ModTime()) {
+			return "", nil
 		}
 	}
 	// Keep a long transcode out of the session mutation lock.
@@ -263,25 +305,15 @@ func (s *SessionService) CompatibleSource(id string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer os.Remove(file.Name())
 	if err := file.Close(); err != nil {
+		os.Remove(file.Name())
 		return "", err
 	}
-	if err := media.Compatible(ctx, session.MediaPath, session.MediaType, file.Name()); err != nil {
+	if err := media.Compatible(ctx, path, session.MediaType, file.Name()); err != nil {
+		os.Remove(file.Name())
 		return "", err
 	}
-	s.w.files.Lock()
-	defer s.w.files.Unlock()
-	if _, err := s.GetSession(id); err != nil {
-		return "", err
-	}
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return "", err
-	}
-	if err := os.Rename(file.Name(), destination); err != nil {
-		return "", err
-	}
-	return s.w.mediaURL("preview", id), nil
+	return file.Name(), nil
 }
 
 func previewName(mediaType string) string {

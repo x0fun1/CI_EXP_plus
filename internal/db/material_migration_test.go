@@ -53,7 +53,7 @@ VALUES ('prompt','Legacy rubric','System','User',1);`)
 		t.Fatalf("existing prompt templates changed: count = %d, err = %v", templateCount, err)
 	}
 	if _, err := conn.Exec(`INSERT INTO material_folders (id,name) VALUES ('folder','Practice');
-INSERT INTO materials (id,name,media_path,media_type) VALUES ('material','Audio','D:/managed/audio.wav','audio');`); err != nil {
+INSERT INTO materials (id,name,stored_path,media_type) VALUES ('material','Audio','audio.wav','audio');`); err != nil {
 		t.Fatal(err)
 	}
 	var folderID string
@@ -82,7 +82,7 @@ VALUES ('material','Older audio','D:/managed/older.wav','audio',4096,'folder',1,
 		var size int64
 		var deleted, withFolder bool
 		var deletedAt *time.Time
-		err = conn.QueryRow(`SELECT media_path,folder_id,size_bytes,is_deleted,deleted_at,deleted_with_folder FROM materials WHERE id='material'`).
+		err = conn.QueryRow(`SELECT stored_path,folder_id,size_bytes,is_deleted,deleted_at,deleted_with_folder FROM materials WHERE id='material'`).
 			Scan(&mediaPath, &folderID, &size, &deleted, &deletedAt, &withFolder)
 		_ = conn.Close()
 		if err != nil || mediaPath != "D:/managed/older.wav" || folderID != "folder" || size != 4096 || !deleted || deletedAt == nil || deletedAt.Day() != 1 || withFolder {
@@ -144,7 +144,7 @@ INSERT INTO sessions (id,title,media_path,media_type,status) VALUES
 		t.Fatal(err)
 	}
 	managed, err = Session(ctx, conn, "managed")
-	if err != nil || managed.MaterialID != "linked" {
+	if err != nil || managed.MaterialID != "linked" || managed.MediaPath != "" {
 		t.Fatalf("purge did not retain prior practice identity: %+v, %v", managed, err)
 	}
 }

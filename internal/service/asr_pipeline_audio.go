@@ -27,14 +27,15 @@ type reviewWave struct {
 }
 
 func (w *Workspace) mergedReviewPath(id string) string {
-	return filepath.Join(w.sessionDir(id), "merged_interleaved.wav")
+	return filepath.Join(w.sessionDir(id), mergedReviewName)
 }
 
 func (w *Workspace) cachedReviewAudio(session model.Session, segments []model.Segment) (*reviewWave, error) {
-	if !validID(session.ID) || session.MergedAudioPath != w.mergedReviewPath(session.ID) {
+	path := w.resolvedMergedPath(session)
+	if path == "" {
 		return nil, errors.New("此练习尚未生成原译融合音频")
 	}
-	wave, err := openReviewWave(session.MergedAudioPath)
+	wave, err := openReviewWave(path)
 	if err != nil {
 		return nil, err
 	}
@@ -63,12 +64,6 @@ func (s *ReviewService) mergeAudio(ctx context.Context, session model.Session, s
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
 	defer cancel()
-	if !filepath.IsAbs(session.MediaPath) {
-		return nil, errors.New("原声路径无效，无法生成融合音频")
-	}
-	if info, err := os.Stat(session.MediaPath); err != nil || !info.Mode().IsRegular() {
-		return nil, errors.New("找不到原声文件，无法生成融合音频")
-	}
 	sessionDir := s.w.sessionDir(session.ID)
 	if err := os.MkdirAll(sessionDir, 0700); err != nil {
 		return nil, err
@@ -78,58 +73,12 @@ func (s *ReviewService) mergeAudio(ctx context.Context, session model.Session, s
 		return nil, err
 	}
 	defer os.RemoveAll(workDir)
-
-	var manifest strings.Builder
-	manifest.WriteString("ffconcat version 1.0\n")
-	var cursor int64
-	for i := range segments {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		segment := &segments[i]
-		if segment.SourceStartMs < 0 || segment.SourceEndMs <= segment.SourceStartMs {
-			return nil, fmt.Errorf("片段 %d 的原文时间范围无效", segment.SeqIndex)
-		}
-		if !filepath.IsAbs(segment.TargetAudioPath) {
-			return nil, fmt.Errorf("片段 %d 的译文路径无效", segment.SeqIndex)
-		}
-		if info, err := os.Stat(segment.TargetAudioPath); err != nil || !info.Mode().IsRegular() {
-			return nil, fmt.Errorf("找不到片段 %d 的译文录音", segment.SeqIndex)
-		}
-		sourceName := fmt.Sprintf("part-%06d-source.wav", i)
-		targetName := fmt.Sprintf("part-%06d-target.wav", i)
-		sourcePath := filepath.Join(workDir, sourceName)
-		targetPath := filepath.Join(workDir, targetName)
-		if err := media.ExtractWAV(ctx, session.MediaPath, sourcePath, segment.SourceStartMs, segment.SourceEndMs); err != nil {
-			return nil, fmt.Errorf("提取片段 %d 原文音频: %w", segment.SeqIndex, err)
-		}
-		if _, err := media.Run(ctx, "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", segment.TargetAudioPath,
-			"-map", "0:a:0", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", "-f", "wav", targetPath); err != nil {
-			return nil, fmt.Errorf("转换片段 %d 译文音频: %w", segment.SeqIndex, err)
-		}
-		sourceSamples, err := countReviewSamples(sourcePath)
-		if err != nil {
-			return nil, fmt.Errorf("读取片段 %d 原文音频: %w", segment.SeqIndex, err)
-		}
-		targetSamples, err := countReviewSamples(targetPath)
-		if err != nil {
-			return nil, fmt.Errorf("读取片段 %d 译文音频: %w", segment.SeqIndex, err)
-		}
-		segment.MergedSourceStartMs = reviewMilliseconds(cursor)
-		segment.MergedSourceEndSample = cursor + sourceSamples
-		segment.MergedSourceEndMs = reviewMilliseconds(segment.MergedSourceEndSample)
-		segment.MergedTargetStartMs = segment.MergedSourceEndMs
-		cursor = segment.MergedSourceEndSample + targetSamples
-		segment.MergedTargetEndSample = cursor
-		segment.MergedTargetEndMs = reviewMilliseconds(cursor)
-		if cursor*2 > reviewPCMMaxSize {
-			return nil, errors.New("练习音频超过单个 WAV 可支持的 4 GiB 大小")
-		}
-		fmt.Fprintf(&manifest, "file '%s'\nfile '%s'\n", sourceName, targetName)
-		mergedPair(i + 1)
+	manifest, cursor, err := s.stageReviewAudio(ctx, session, segments, workDir, mergedPair)
+	if err != nil {
+		return nil, err
 	}
 	manifestPath := filepath.Join(workDir, "audio.ffconcat")
-	if err := os.WriteFile(manifestPath, []byte(manifest.String()), 0600); err != nil {
+	if err := os.WriteFile(manifestPath, []byte(manifest), 0600); err != nil {
 		return nil, err
 	}
 	staged := filepath.Join(workDir, "merged.wav")
@@ -143,11 +92,74 @@ func (s *ReviewService) mergeAudio(ctx context.Context, session model.Session, s
 		}
 		return nil, errors.New("拼接后的音频长度未匹配各片段边界")
 	}
-	session.MergedAudioPath = s.w.mergedReviewPath(session.ID)
+	session.MergedAudioPath = sessionStoredPath(session.ID, mergedReviewName)
 	if err := s.persistMerge(ctx, session, segments, staged); err != nil {
 		return nil, err
 	}
 	return s.w.cachedReviewAudio(session, segments)
+}
+
+func (s *ReviewService) stageReviewAudio(ctx context.Context, session model.Session, segments []model.Segment, workDir string, mergedPair func(int)) (string, int64, error) {
+	// Only these source reads depend on the active library. The finished cuts
+	// are in the data directory, so merging and transcription can keep running.
+	s.w.libraryRead.RLock()
+	defer s.w.libraryRead.RUnlock()
+	sourceFile, err := s.w.checkedSessionSource(session)
+	if err != nil {
+		return "", 0, fmt.Errorf("无法读取原声文件并生成融合音频: %w", err)
+	}
+
+	var manifest strings.Builder
+	manifest.WriteString("ffconcat version 1.0\n")
+	var cursor int64
+	for i := range segments {
+		if err := ctx.Err(); err != nil {
+			return "", 0, err
+		}
+		segment := &segments[i]
+		if segment.SourceStartMs < 0 || segment.SourceEndMs <= segment.SourceStartMs {
+			return "", 0, fmt.Errorf("片段 %d 的原文时间范围无效", segment.SeqIndex)
+		}
+		targetFile := s.w.recordingPath(*segment)
+		if targetFile == "" {
+			return "", 0, fmt.Errorf("片段 %d 的译文路径无效", segment.SeqIndex)
+		}
+		if info, err := os.Stat(targetFile); err != nil || !info.Mode().IsRegular() {
+			return "", 0, fmt.Errorf("找不到片段 %d 的译文录音", segment.SeqIndex)
+		}
+		sourceName := fmt.Sprintf("part-%06d-source.wav", i)
+		targetName := fmt.Sprintf("part-%06d-target.wav", i)
+		sourcePath := filepath.Join(workDir, sourceName)
+		targetPath := filepath.Join(workDir, targetName)
+		if err := media.ExtractWAV(ctx, sourceFile, sourcePath, segment.SourceStartMs, segment.SourceEndMs); err != nil {
+			return "", 0, fmt.Errorf("提取片段 %d 原文音频: %w", segment.SeqIndex, err)
+		}
+		if _, err := media.Run(ctx, "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", targetFile,
+			"-map", "0:a:0", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", "-f", "wav", targetPath); err != nil {
+			return "", 0, fmt.Errorf("转换片段 %d 译文音频: %w", segment.SeqIndex, err)
+		}
+		sourceSamples, err := countReviewSamples(sourcePath)
+		if err != nil {
+			return "", 0, fmt.Errorf("读取片段 %d 原文音频: %w", segment.SeqIndex, err)
+		}
+		targetSamples, err := countReviewSamples(targetPath)
+		if err != nil {
+			return "", 0, fmt.Errorf("读取片段 %d 译文音频: %w", segment.SeqIndex, err)
+		}
+		segment.MergedSourceStartMs = reviewMilliseconds(cursor)
+		segment.MergedSourceEndSample = cursor + sourceSamples
+		segment.MergedSourceEndMs = reviewMilliseconds(segment.MergedSourceEndSample)
+		segment.MergedTargetStartMs = segment.MergedSourceEndMs
+		cursor = segment.MergedSourceEndSample + targetSamples
+		segment.MergedTargetEndSample = cursor
+		segment.MergedTargetEndMs = reviewMilliseconds(cursor)
+		if cursor*2 > reviewPCMMaxSize {
+			return "", 0, errors.New("练习音频超过单个 WAV 可支持的 4 GiB 大小")
+		}
+		fmt.Fprintf(&manifest, "file '%s'\nfile '%s'\n", sourceName, targetName)
+		mergedPair(i + 1)
+	}
+	return manifest.String(), cursor, nil
 }
 
 func (s *ReviewService) persistMerge(ctx context.Context, session model.Session, segments []model.Segment, staged string) error {
@@ -173,7 +185,7 @@ func (s *ReviewService) persistMerge(ctx context.Context, session model.Session,
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := os.Rename(staged, session.MergedAudioPath); err != nil {
+	if err := os.Rename(staged, s.w.mergedReviewPath(session.ID)); err != nil {
 		return fmt.Errorf("保存原译融合音频: %w", err)
 	}
 	// The cache is reused only when its path and every boundary were committed.

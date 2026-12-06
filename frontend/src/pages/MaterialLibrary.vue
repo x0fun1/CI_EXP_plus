@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
-import { Archive, AudioLines, ChevronRight, CircleCheck, Clock3, Film, Folder, FolderPlus, LoaderCircle, Pencil, Play, RotateCcw, Trash2, TriangleAlert, Upload } from 'lucide-vue-next'
+import { Archive, AudioLines, ChevronRight, CircleCheck, Clock3, Film, Folder, FolderOpen, FolderPlus, LoaderCircle, Pencil, Play, RotateCcw, Trash2, TriangleAlert, Upload } from 'lucide-vue-next'
 import { clock, errorText, services, type Material, type MaterialFolder, type MaterialListing, type MaterialTrash, type Session } from '../api'
 
 const emit = defineEmits<{ practice: [session: Session] }>()
@@ -130,6 +130,10 @@ function importFiles(paths: string[]) {
 
 function pickFiles() {
   return run('正在导入素材…', async () => importIntoFolder((await services().MaterialService.PickMediaFiles()) ?? []))
+}
+
+function openLibraryLocation() {
+  return run('正在打开素材库位置…', () => services().StorageService.OpenLibraryFolder())
 }
 
 defineExpose({ importFiles })
@@ -334,6 +338,7 @@ onBeforeUnmount(() => {
           <Upload :size="16" />导入素材
         </button>
         <button type="button" class="btn" :disabled="!!pending" @click="editFolder()"><FolderPlus :size="16" />新建文件夹</button>
+        <button type="button" class="btn" :disabled="!!pending" @click="openLibraryLocation"><FolderOpen :size="16" aria-hidden="true" />打开素材库位置</button>
         <button type="button" class="btn-danger" :disabled="!!pending || (!listing.folder && !listing.folders.length && !listing.materials.length)" @click="clearLibrary">
           <Trash2 :size="16" />清空素材库
         </button>

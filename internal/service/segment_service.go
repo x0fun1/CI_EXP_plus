@@ -25,7 +25,11 @@ type SegmentService struct{ w *Workspace }
 func NewSegmentService(w *Workspace) *SegmentService { return &SegmentService{w: w} }
 
 func (s *SegmentService) ListSegments(sessionID string) ([]model.Segment, error) {
-	return db.Segments(s.w.ctx, s.w.db, sessionID)
+	segments, err := db.Segments(s.w.ctx, s.w.db, sessionID)
+	for i := range segments {
+		segments[i] = s.w.withSegmentPaths(segments[i])
+	}
+	return segments, err
 }
 
 func (s *SegmentService) RecordingURL(id string) (string, error) {
@@ -165,7 +169,8 @@ func (s *SegmentService) save(sessionID string, startMs, endMs, durationMs int64
 	}
 	// A retry after an IPC error returns the previously committed recording.
 	if lastID != "" && startMs == lastStart && endMs == lastEnd {
-		return db.Segment(ctx, tx, lastID)
+		segment, err := db.Segment(ctx, tx, lastID)
+		return s.w.withSegmentPaths(segment), err
 	}
 	if session.Status == "completed" {
 		return model.Segment{}, errors.New("本次练习已完成")
@@ -180,10 +185,11 @@ func (s *SegmentService) save(sessionID string, startMs, endMs, durationMs int64
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return model.Segment{}, err
 	}
-	path := filepath.Join(dir, fmt.Sprintf("seg_%03d.wav", seq))
+	storedPath := recordingStoredPath(sessionID, seq)
+	path := filepath.Join(s.w.root, filepath.FromSlash(storedPath))
 	if _, err := tx.ExecContext(ctx, `INSERT INTO segments
 		(id,session_id,seq_index,source_start_ms,source_end_ms,target_audio_path,target_duration_ms,created_at)
-		VALUES (?,?,?,?,?,?,?,?)`, id, sessionID, seq, startMs, endMs, path, durationMs, created); err != nil {
+		VALUES (?,?,?,?,?,?,?,?)`, id, sessionID, seq, startMs, endMs, storedPath, durationMs, created); err != nil {
 		return model.Segment{}, err
 	}
 	status := "practicing"

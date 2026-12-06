@@ -62,7 +62,7 @@ CREATE TABLE IF NOT EXISTS prompt_templates (
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );`
 
-const schemaVersion = 4
+const schemaVersion = 5
 
 func Open(ctx context.Context, path string) (*sql.DB, error) {
 	abs, err := filepath.Abs(path)
@@ -133,8 +133,12 @@ func migrate(ctx context.Context, conn *sql.DB) error {
 		if err := migrateReviewAudio(ctx, tx); err != nil {
 			return fmt.Errorf("升级原译融合复盘: %w", err)
 		}
-		if _, err := tx.ExecContext(ctx, `PRAGMA user_version=4`); err != nil {
-			return err
+	}
+	if version < 5 {
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE materials RENAME COLUMN media_path TO stored_path;
+ALTER TABLE materials ADD COLUMN legacy_external_path TEXT NOT NULL DEFAULT '';
+PRAGMA user_version=5;`); err != nil {
+			return fmt.Errorf("升级可移植素材库: %w", err)
 		}
 	}
 	return tx.Commit()

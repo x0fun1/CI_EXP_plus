@@ -49,6 +49,15 @@ export interface MaterialListing extends MaterialTrash {
   trashCount: number
 }
 
+export interface StorageInfo {
+  dataDir: string
+  libraryDir: string
+  defaultLibraryDir: string
+  isDefaultLibrary: boolean
+  libraryBytes: number
+  cleanupWarning?: string
+}
+
 export interface Segment {
   id: string
   sessionId: string
@@ -169,6 +178,14 @@ interface Services {
     PermanentDeleteFolder(id: string): Promise<void>
     EmptyTrash(): Promise<void>
     AutoCleanExpiredTrash(): Promise<void>
+  }
+  StorageService: {
+    GetStorageInfo(): Promise<StorageInfo>
+    OpenLibraryFolder(): Promise<void>
+    OpenDataFolder(): Promise<void>
+    PickLibraryFolder(): Promise<string>
+    ChangeLibraryPath(newPath: string): Promise<StorageInfo>
+    ResetLibraryPathToDefault(): Promise<StorageInfo>
   }
   SegmentService: {
     ListSegments(sessionID: string): Promise<Segment[]>

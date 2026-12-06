@@ -114,7 +114,7 @@ func (s *ReviewService) GetReviewProgress(sessionID string) (model.ReviewProgres
 		return state, nil
 	}
 	wave.file.Close()
-	state.MergedAudioPath = session.MergedAudioPath
+	state.MergedAudioPath = s.w.resolvedMergedPath(session)
 	state.Percent = reviewMergePercent
 	if err := s.w.db.QueryRowContext(ctx, `SELECT review_model_id,review_model_name FROM sessions WHERE id=?`, sessionID).
 		Scan(&state.ModelID, &state.ModelName); err != nil {
@@ -296,5 +296,5 @@ func (s *ReviewService) storeTranscription(ctx context.Context, segment model.Se
 	if err != nil {
 		return model.Segment{}, err
 	}
-	return updated, tx.Commit()
+	return s.w.withSegmentPaths(updated), tx.Commit()
 }
