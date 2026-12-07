@@ -4,7 +4,7 @@ import { AudioLines, Check, ChevronRight, Flag, FolderOpen, LoaderCircle, Mic, P
 import WaveSurfer from 'wavesurfer.js'
 import Regions from 'wavesurfer.js/dist/plugins/regions.esm.js'
 import { clock, errorText, mergeSegment, services, type Segment, type Session } from '../api'
-import { boundedRecordingEnd, nextCueAfter, normalizeCuePoints } from '../cues'
+import { boundedPracticeSeek, boundedRecordingEnd, nextCueAfter, normalizeCuePoints } from '../cues'
 import { Microphone, wavBase64 } from '../recorder'
 import { waveformPeaks } from '../waveform_peaks'
 import RuntimeErrorNotice from '../components/RuntimeErrorNotice.vue'
@@ -28,6 +28,7 @@ const compatible = ref(false)
 const waveLoading = ref(true)
 const loaded = ref(false)
 const position = ref(0)
+const scrubbing = ref(false)
 const elapsed = ref(0)
 const levels = ref<number[]>(Array(29).fill(0))
 const player = ref<HTMLMediaElement>()
@@ -37,6 +38,7 @@ const duration = computed(() => props.session.durationMs)
 const latestEnd = computed(() => segments.value.at(-1)?.sourceEndMs ?? 0)
 const locked = computed(() => ['preparing', 'cue', 'recording', 'saving', 'unsaved'].includes(phase.value) || ending.value)
 const editable = computed(() => ['ready', 'paused'].includes(phase.value) && loaded.value && !ending.value && !props.importing)
+const canSeek = computed(() => loaded.value && !ending.value && !props.importing && !cueSaving.value && (editable.value || phase.value === 'playing'))
 const canEditCue = computed(() => editable.value && mode.value === 'preset' && !cueSaving.value)
 const nextCue = computed(() => mode.value === 'preset' ? nextCueAfter(cues.value, segmentStart.value) : undefined)
 const segmentStart = ref(0)
@@ -45,6 +47,7 @@ let segmentEnd = 0
 let began = 0
 let lastMeter = 0
 let sampleFrame = 0
+let seekCommitFrame = 0
 let wave: WaveSurfer | undefined
 let regions: Regions | undefined
 let peaks = new Float32Array([0, 0])
@@ -77,7 +80,7 @@ watch(denoise, value => {
   microphone.release()
 })
 watch([editable, canEditCue, cues, segments], () => drawMarkers())
-watch(editable, value => wave?.setOptions({ interact: value }))
+watch(canSeek, value => wave?.setOptions({ interact: value, dragToSeek: value ? { debounceTime: 0 } : false }))
 
 function drawMarkers() {
   if (!regions || !wave?.getDuration()) return
@@ -99,7 +102,7 @@ function drawMarkers() {
     let marker = markers.get(ms)
     if (!marker) {
       const label = document.createElement('span')
-      label.style.cssText = 'position:absolute;left:0;white-space:nowrap;pointer-events:none;border-radius:4px;background:#4338ca;color:white;font:10px/16px monospace;padding:0 4px'
+      label.style.cssText = 'position:absolute;left:0;white-space:nowrap;pointer-events:none;border-radius:5px;border:1px solid rgb(var(--separator));background:rgb(var(--bg-elevated));color:rgb(var(--accent-text));font-family:ui-monospace,monospace;font-size:var(--type-meta);line-height:1.35;font-variant-numeric:tabular-nums;padding:1px 5px'
       const region = regions.addRegion({ id: String(ms), start: ms / 1000, drag, resize: false, color: 'transparent' })
       if (region.element) {
         region.element.style.width = '12px'
@@ -111,20 +114,31 @@ function drawMarkers() {
     if (marker.region.drag !== drag) marker.region.setOptions({ drag })
     if (marker.region.start !== ms / 1000) marker.region.setOptions({ start: ms / 1000, end: ms / 1000 })
     const text = String(index + 1)
-    const x = width * ms / duration.value
-    const lane = laneEnds.findIndex(end => x >= end)
-    if (lane >= 0) laneEnds[lane] = x + text.length * 7 + 10
     if (marker.label.textContent !== text) marker.label.textContent = text
+    marker.label.hidden = false
+    const labelSize = marker.label.getBoundingClientRect()
+    const x = width * ms / duration.value
+    const labelLeft = Math.min(0, width - x - labelSize.width - 2)
+    marker.label.style.left = `${labelLeft}px`
+    const lane = laneEnds.findIndex(end => x + labelLeft >= end)
+    if (lane >= 0) laneEnds[lane] = x + labelLeft + labelSize.width + 5
     marker.label.hidden = lane < 0
-    if (lane >= 0) marker.label.style.top = `${lane * 18}px`
+    if (lane >= 0) marker.label.style.top = `${lane * Math.ceil(labelSize.height + 4)}px`
     if (!marker.region.element) continue
     marker.region.element.title = `${text} · ${clock(ms, true)}`
-    marker.region.element.style.borderLeft = `2px dashed ${saved.has(ms) ? '#10b981' : '#818cf8'}`
+    marker.region.element.setAttribute('aria-label', `打点 ${text}，${clock(ms, true)}`)
+    marker.region.element.style.borderLeft = `1px dashed rgb(var(${saved.has(ms) ? '--positive' : '--accent'}))`
   }
 }
 
+function waveformColors() {
+  const styles = getComputedStyle(document.documentElement)
+  const color = (token: string, alpha = 1) => `rgb(${styles.getPropertyValue(token).trim()} / ${alpha})`
+  return { waveColor: color('--text-secondary', .7), progressColor: color('--accent', .88), cursorColor: color('--accent-text') }
+}
+
 function rebuildColors() {
-  wave?.setOptions({ waveColor: document.documentElement.classList.contains('dark') ? '#516184' : '#a7afd1' })
+  wave?.setOptions(waveformColors())
 }
 
 function setupWave() {
@@ -132,22 +146,27 @@ function setupWave() {
   regions = Regions.create()
   wave = WaveSurfer.create({
     container: waveform.value, media: player.value, peaks: [peaks], duration: duration.value / 1000,
-    height: 111, barWidth: 2, barGap: 2, barRadius: 2, cursorWidth: 2,
-    cursorColor: '#a5b4fc', waveColor: '#516184', progressColor: '#6366f1',
-    interact: editable.value, plugins: [regions],
+    height: 140, barWidth: 2, barGap: 3, barRadius: 2, cursorWidth: 2,
+    ...waveformColors(),
+    interact: canSeek.value, dragToSeek: canSeek.value ? { debounceTime: 0 } : false, plugins: [regions],
   })
   rebuildColors()
   wave.on('ready', drawMarkers)
   markerResize = new ResizeObserver(drawMarkers)
   markerResize.observe(waveform.value)
   wave.on('click', fraction => {
-    if (!editable.value) return
+    if (!canSeek.value) return
     const ms = Math.round(fraction * duration.value)
     if (cueTool.value && canEditCue.value) {
       seek(position.value)
       void addCue(ms)
     } else seek(ms)
   })
+  wave.on('drag', fraction => {
+    if (canSeek.value) seek(Math.round(fraction * duration.value))
+  })
+  wave.on('dragstart', () => { scrubbing.value = true })
+  wave.on('dragend', finishSeek)
   regions.on('region-clicked', (_marker, event) => event.stopPropagation())
   regions.on('region-updated', marker => {
     const old = Number(marker.id)
@@ -175,17 +194,33 @@ async function addCue(ms: number) {
 }
 
 function seek(ms: number) {
-  if (!editable.value || !player.value) return
-  const limit = Math.max(latestEnd.value, Math.min(duration.value - 1, Math.floor(player.value.duration * 1000) - 1))
-  const next = Math.min(limit, Math.max(latestEnd.value, ms))
-  player.value.currentTime = next / 1000
+  if (!canSeek.value || !player.value) return
+  const next = boundedPracticeSeek(ms, latestEnd.value, duration.value, player.value.duration * 1000)
+  if (next === undefined) return
+  if (wave) wave.setTime(next / 1000)
+  else player.value.currentTime = next / 1000
   position.value = next
   segmentStart.value = next
+}
+
+function finishSeek() {
+  cancelAnimationFrame(seekCommitFrame)
+  seekCommitFrame = requestAnimationFrame(() => {
+    seekCommitFrame = 0
+    if (canSeek.value) seek(position.value)
+    scrubbing.value = false
+    updateTime()
+  })
 }
 
 function updateTime() {
   const audio = player.value
   if (!audio || !loaded.value || phase.value !== 'playing') return
+  if (scrubbing.value) return
+  if (audio.currentTime * 1000 < latestEnd.value) {
+    seek(latestEnd.value)
+    return
+  }
   position.value = Math.min(duration.value, Math.round(audio.currentTime * 1000))
   const boundary = nextCue.value
   if (boundary !== undefined && position.value >= boundary) void startRecording(boundary)
@@ -205,6 +240,7 @@ function loop(now: number) {
 
 function startFrames() {
   cancelAnimationFrame(sampleFrame)
+  cancelAnimationFrame(seekCommitFrame)
   sampleFrame = requestAnimationFrame(loop)
 }
 
@@ -360,7 +396,7 @@ async function finish() {
 
 function shortcut(event: KeyboardEvent) {
   if (event.isComposing || event.repeat || event.ctrlKey || event.metaKey || event.altKey || event.defaultPrevented ||
-    (event.target instanceof HTMLElement && event.target.closest('input,select,textarea,dialog,[contenteditable]'))) return
+    (event.target instanceof HTMLElement && event.target.closest('button,a,summary,input,select,textarea,dialog,[contenteditable]'))) return
   if (event.code === 'Space' && phase.value === 'playing') { event.preventDefault(); manualCut() }
   if (event.key === 'Enter' && phase.value === 'recording') { event.preventDefault(); void saveRecording() }
 }
@@ -384,6 +420,7 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   active = false
   cancelAnimationFrame(sampleFrame)
+  cancelAnimationFrame(seekCommitFrame)
   themeObserver?.disconnect()
   markerResize?.disconnect()
   window.removeEventListener('keydown', shortcut)
@@ -395,90 +432,139 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="page-wrap">
-    <header class="mb-6 flex flex-wrap items-end justify-between gap-4">
+  <div class="page-wrap studio-page">
+    <header class="page-toolbar">
       <div>
-        <h1 class="page-title">交传练习室</h1>
-        <div class="muted mt-2 flex items-center gap-2.5"><span class="max-w-[45vw] truncate" :title="session.title">{{ session.title }}</span><span aria-hidden="true">·</span><span class="number">{{ clock(duration) }}</span></div>
+        <h1 class="type-title">交传练习室</h1>
+        <div class="muted type-caption mt-2 flex flex-wrap items-center gap-2.5"><span class="max-w-[60vw] truncate" :title="session.title">{{ session.title }}</span><span aria-hidden="true">·</span><span class="number">{{ clock(duration) }}</span><span class="studio-segment-count number">已完成 {{ segments.length }} 段</span></div>
       </div>
-      <button v-if="phase !== 'completed' && segments.length" type="button" class="btn" :disabled="locked || importing" @click="finish"><Flag :size="15" />结束练习并进入复盘</button>
+      <button v-if="phase !== 'completed' && segments.length" type="button" class="btn" aria-label="结束练习并进入复盘" title="结束练习并进入复盘" :disabled="locked || importing" @click="finish"><Flag :size="15" />结束练习并进入复盘</button>
     </header>
 
     <RuntimeErrorNotice v-if="error || importError" :message="error || importError" class="mb-4" />
     <RuntimeErrorNotice :message="waveError" only-ffmpeg class="mb-4" />
-    <div class="grid min-w-0 gap-5">
-        <section class="surface min-w-0 overflow-hidden" aria-label="原声和波形">
-          <div class="divider flex flex-wrap items-center justify-between gap-3 border-b px-5 py-3.5">
-            <div class="flex items-center gap-2.5 font-semibold"><AudioLines :size="19" class="accent" />原声时间轴</div>
+    <div class="studio-console" :data-state="phase">
+        <section class="min-w-0 overflow-hidden" aria-label="原声和波形">
+          <div class="console-toolbar">
+            <div class="flex items-center gap-2.5"><AudioLines :size="18" class="accent" /><h2 class="type-section">原声时间轴</h2></div>
             <div class="flex flex-wrap items-center gap-2">
-              <div class="flex rounded-lg bg-[rgb(var(--subtle))] p-0.5" aria-label="分段模式">
+              <div class="mode-switch" aria-label="分段模式">
                 <button v-for="item in (['blind', 'preset'] as const)" :key="item" type="button" class="mode-btn" :aria-pressed="mode === item" :disabled="!editable || cueSaving" @click="mode = item; cueTool = false">{{ item === 'blind' ? '实时盲听' : '预设打点' }}</button>
               </div>
               <label class="flex items-center gap-2"><span class="sr-only">播放倍速</span><select v-model.number="speed" class="field number w-[84px] px-2 py-1.5 pr-1" aria-label="播放倍速" :disabled="locked"><option v-for="rate in [0.75, 1, 1.25, 1.5]" :key="rate" :value="rate">{{ rate.toFixed(2) }}×</option></select></label>
             </div>
           </div>
-          <div class="grid min-w-0 gap-4 px-5 py-5" :class="session.mediaType === 'video' ? 'lg:grid-cols-[minmax(160px,1fr)_minmax(0,2fr)]' : ''">
-            <video v-if="session.mediaType === 'video'" ref="player" class="aspect-video max-h-52 w-full self-center rounded-lg bg-black object-contain" playsinline preload="metadata" @loadedmetadata="metadata" @timeupdate="updateTime" @ended="endOfSource" @error="mediaError"></video>
+          <div class="waveform-layout" :class="session.mediaType === 'video' ? 'lg:grid-cols-[minmax(180px,1fr)_minmax(0,2fr)]' : ''">
+            <video v-if="session.mediaType === 'video'" ref="player" class="source-video" aria-label="原文视频" playsinline preload="metadata" @loadedmetadata="metadata" @timeupdate="updateTime" @ended="endOfSource" @error="mediaError"></video>
             <audio v-else ref="player" preload="metadata" @loadedmetadata="metadata" @timeupdate="updateTime" @ended="endOfSource" @error="mediaError"></audio>
             <div class="min-w-0">
-              <div class="relative overflow-hidden rounded-xl bg-[rgb(var(--bg))] px-2 pb-1 pt-2" :class="cueTool ? 'cursor-crosshair' : ''" aria-label="原声波形">
-                <div ref="waveform" class="waveform min-h-[111px]"></div>
-                <p v-if="compatible || waveLoading || waveError" class="pointer-events-none absolute inset-x-3 top-3 flex items-center justify-center gap-2 rounded px-2 py-1 text-center text-xs quiet" :title="waveError">
+              <div class="waveform-canvas" :class="cueTool ? 'cursor-crosshair' : ''" aria-label="原声波形" :aria-disabled="!canSeek">
+                <div ref="waveform" class="waveform min-h-[140px]"></div>
+                <p v-if="compatible || waveLoading || waveError" class="waveform-notice" :title="waveError" role="status">
                   <LoaderCircle v-if="compatible || waveLoading" :size="14" class="animate-spin" />{{ compatible ? '正在转换为可播放格式…' : waveLoading ? '正在生成波形…' : '波形不可用，仍可使用进度条' }}
                 </p>
               </div>
-              <input type="range" class="mt-3 w-full" aria-label="原声进度" :min="latestEnd" :max="duration" :value="position" :disabled="!editable || latestEnd >= duration" @input="seek(Number(($event.target as HTMLInputElement).value))">
-              <div class="number quiet mt-1.5 flex justify-between text-xs"><span>{{ clock(position, true) }}</span><span>{{ clock(duration, true) }}</span></div>
+              <input type="range" class="source-range" aria-label="原声进度" :min="latestEnd" :max="duration" :value="position" :disabled="!canSeek || latestEnd >= duration" @pointerdown="scrubbing = true" @pointerup="finishSeek" @pointercancel="finishSeek" @input="seek(Number(($event.target as HTMLInputElement).value))" @change="finishSeek" @blur="finishSeek">
+              <div class="timeline-labels"><span class="number">{{ clock(position, true) }}</span><span v-if="nextCue !== undefined" class="number hidden sm:inline">下一打点 {{ clock(nextCue, true) }}</span><span class="number">{{ clock(duration, true) }}</span></div>
             </div>
           </div>
-          <div v-if="mode === 'preset'" class="divider flex flex-wrap items-center gap-2.5 border-t px-5 py-3">
-            <button type="button" class="btn" :class="cueTool ? 'pill-indigo' : ''" :aria-pressed="cueTool" :disabled="!canEditCue" @click="cueTool = !cueTool"><Flag :size="14" />{{ cueTool ? '结束打点' : '在波形上打点' }}</button>
+          <div v-if="mode === 'preset'" class="cue-tools">
+            <button type="button" class="btn" :class="cueTool ? 'cue-tool-active' : ''" :title="cueTool ? '结束波形打点' : '启用波形打点'" :aria-pressed="cueTool" :disabled="!canEditCue" @click="cueTool = !cueTool"><Flag :size="14" />{{ cueTool ? '结束打点' : '在波形上打点' }}</button>
             <button type="button" class="btn-ghost" :disabled="!canEditCue || position <= latestEnd || position >= duration" @click="addCue(position)">在当前位置打点</button>
-            <div v-for="(ms, index) in cues" :key="ms" class="pill gap-1.5" :class="ms > latestEnd ? 'pill-indigo' : ''">
-              <button type="button" class="number" :disabled="!editable || ms <= latestEnd" :aria-label="`定位打点 ${index + 1}`" @click="seek(ms)">{{ index + 1 }} · {{ clock(ms, true) }}</button>
-              <button type="button" class="rounded p-0.5 hover:bg-indigo-500/20" :aria-label="`删除打点 ${index + 1}`" :disabled="!canEditCue || ms <= latestEnd" @click="saveCues(cues.filter(point => point !== ms))"><X :size="12" /></button>
+            <div v-for="(ms, index) in cues" :key="ms" class="cue-chip" :data-upcoming="ms > latestEnd">
+              <button type="button" class="number" :disabled="!editable || ms <= latestEnd" :aria-label="`定位打点 ${index + 1}`" :title="`定位打点 ${index + 1}`" @click="seek(ms)">{{ index + 1 }} · {{ clock(ms, true) }}</button>
+              <button type="button" class="cue-remove" :aria-label="`删除打点 ${index + 1}`" :title="`删除打点 ${index + 1}`" :disabled="!canEditCue || ms <= latestEnd" @click="saveCues(cues.filter(point => point !== ms))"><X :size="12" /></button>
             </div>
-            <p v-if="cueTool" class="quiet w-full text-xs">点击波形添加，拖动虚线调整位置。</p>
+            <p v-if="cueTool" class="quiet w-full type-caption">点击波形添加，拖动虚线调整位置。</p>
           </div>
         </section>
 
-        <section class="surface flex min-h-[260px] flex-col items-center justify-center gap-4 px-5 py-6 text-center" aria-label="练习控制">
-          <div class="flex items-center gap-3" aria-live="polite">
-            <span v-if="phase === 'recording'" class="record-indicator h-3 w-3 rounded-full bg-rose-500"></span>
-            <span v-else-if="phase === 'playing'" class="play-indicator h-3 w-3 rounded-full bg-indigo-500"></span>
+        <section class="console-control" aria-label="练习控制">
+          <p class="console-eyebrow number">本轮 · {{ String(segments.length + 1).padStart(2, '0') }}</p>
+          <div class="console-status" aria-live="polite">
+            <span v-if="phase === 'recording'" class="status-dot recording-dot" aria-hidden="true"></span>
+            <span v-else-if="phase === 'playing'" class="status-dot playing-dot" aria-hidden="true"></span>
             <LoaderCircle v-else-if="locked && phase !== 'unsaved'" :size="19" class="accent animate-spin" />
-            <Check v-else-if="phase === 'completed'" :size="22" class="text-emerald-500" />
-            <h2 class="text-2xl font-semibold tracking-tight">{{ statusInfo[phase].label }}</h2>
+            <Check v-else-if="phase === 'completed'" :size="22" class="completed-icon" />
+            <h2 class="console-status-title">{{ statusInfo[phase].label }}</h2>
           </div>
-          <div v-if="phase === 'recording'" class="flex items-center gap-4" aria-label="麦克风实时音量">
-            <div class="flex h-9 items-center gap-[3px]" aria-hidden="true"><span v-for="(level, n) in levels" :key="n" class="w-[3px] rounded-full bg-rose-500 transition-[height]" :style="{ height: `${3 + 30 * level}px`, opacity: 0.45 + n / levels.length * 0.55 }"></span></div>
-            <span class="number min-w-[75px] text-lg text-rose-500">{{ clock(elapsed, true) }}</span>
+          <div v-if="phase === 'recording'" class="recording-meter" aria-label="麦克风实时音量">
+            <div class="meter-bars" aria-hidden="true"><span v-for="(level, n) in levels" :key="n" :style="{ height: `${4 + 30 * level}px`, opacity: 0.35 + n / levels.length * 0.65 }"></span></div>
+            <span class="recording-time number">{{ clock(elapsed, true) }}</span>
           </div>
-          <p v-else class="muted text-sm">{{ statusInfo[phase].detail }}</p>
+          <p v-else class="muted type-caption">{{ statusInfo[phase].detail }}</p>
 
-          <div class="flex flex-wrap justify-center gap-2.5">
-            <button v-if="phase === 'playing'" type="button" class="btn-primary min-h-11" @click="manualCut"><Mic :size="17" />暂停并开始口译<kbd class="key ml-1">Space</kbd></button>
-            <button v-if="phase === 'playing'" type="button" class="btn min-h-11" @click="pause"><Pause :size="16" />暂停播放</button>
-            <button v-if="phase === 'recording'" type="button" class="btn min-h-11 border-rose-500 bg-rose-600 text-white hover:!bg-rose-500" @click="saveRecording"><Square :size="15" />{{ segmentEnd >= duration ? '保存录音并进入复盘' : '结束本段并播放下一段' }}<kbd class="key ml-1">Enter</kbd></button>
-            <button v-if="phase === 'ready' || phase === 'paused'" type="button" class="btn-primary min-h-11" :disabled="!editable || cueSaving" @click="play"><Play :size="17" />{{ phase === 'ready' ? '开始练习' : '继续播放' }}</button>
-            <template v-if="phase === 'unsaved'"><button type="button" class="btn-primary" @click="saveRecording"><RotateCcw :size="15" />重试保存</button><button type="button" class="btn-danger" @click="discardRecording">放弃本段</button></template>
-            <button v-if="phase === 'completed'" type="button" class="btn-primary min-h-11" @click="emit('review')">进入复盘<ChevronRight :size="16" /></button>
+          <div class="console-actions">
+            <button v-if="phase === 'playing'" type="button" class="btn-primary min-h-11" aria-label="暂停并开始口译" aria-keyshortcuts="Space" title="暂停原文并开始口译录音（Space）" @click="manualCut"><Mic :size="17" />暂停并开始口译<kbd class="key ml-1">Space</kbd></button>
+            <button v-if="phase === 'playing'" type="button" class="btn min-h-11" title="暂停原文播放" @click="pause"><Pause :size="16" />暂停播放</button>
+            <button v-if="phase === 'recording'" type="button" class="btn recording-action min-h-11" :aria-label="segmentEnd >= duration ? '保存录音并进入复盘' : '结束本段并播放下一段'" aria-keyshortcuts="Enter" :title="segmentEnd >= duration ? '保存录音并进入复盘（Enter）' : '结束本段录音并播放下一段（Enter）'" @click="saveRecording"><Square :size="15" />{{ segmentEnd >= duration ? '保存录音并进入复盘' : '结束本段并播放下一段' }}<kbd class="key ml-1">Enter</kbd></button>
+            <button v-if="phase === 'ready' || phase === 'paused'" type="button" class="btn-primary min-h-11" :title="phase === 'ready' ? '开始交传练习' : '继续播放原文'" :disabled="!editable || cueSaving" @click="play"><Play :size="17" />{{ phase === 'ready' ? '开始练习' : '继续播放' }}</button>
+            <template v-if="phase === 'unsaved'"><button type="button" class="btn-primary" aria-label="重试保存本段录音" title="重试保存本段录音" @click="saveRecording"><RotateCcw :size="15" />重试保存</button><button type="button" class="btn-danger" @click="discardRecording">放弃本段</button></template>
+            <button v-if="phase === 'completed'" type="button" class="btn-primary min-h-11" title="进入双轨复盘" @click="emit('review')">进入复盘<ChevronRight :size="16" /></button>
           </div>
 
-          <div v-if="phase !== 'completed'" class="muted flex flex-wrap items-center justify-center gap-5 text-xs">
+          <div v-if="phase !== 'completed'" class="console-options">
             <label class="flex cursor-pointer items-center gap-1.5"><input v-model="beep" type="checkbox" :disabled="locked"><Volume2 :size="14" />提示音</label>
             <label class="flex cursor-pointer items-center gap-1.5"><input v-model="denoise" type="checkbox" :disabled="!editable">麦克风降噪</label>
           </div>
         </section>
-        <div v-if="!locked && phase !== 'playing'" class="dropzone divider flex flex-wrap items-center justify-between gap-2 rounded-xl border border-dashed px-4 py-3">
-          <p class="quiet text-xs">也可以拖入新的音视频素材，开启另一场练习。</p>
-          <button class="btn-ghost" type="button" :disabled="importing" @click="emit('browse')"><FolderOpen :size="15" />{{ importing ? '导入中…' : '选择新素材' }}</button>
-        </div>
     </div>
+        <div v-if="!locked && phase !== 'playing'" class="studio-import dropzone">
+          <p class="quiet type-caption">也可以拖入新的音视频素材，开启另一场练习。</p>
+          <button class="btn-ghost" type="button" title="选择新素材并开始另一场练习" :disabled="importing" @click="emit('browse')"><FolderOpen :size="15" />{{ importing ? '导入中…' : '选择新素材' }}</button>
+        </div>
   </div>
 </template>
 
 <style scoped>
-.mode-btn { border-radius: 6px; color: rgb(var(--muted)); padding: 6px 10px; font-size: 12px; font-weight: 600; }
-.mode-btn[aria-pressed='true'] { color: rgb(var(--accent-text)); background: rgb(var(--accent) / .14); }
+.studio-page { max-width: 1160px; }
+.studio-segment-count { color: rgb(var(--text-tertiary)); }
+.studio-console { min-width: 0; overflow: hidden; border: 1px solid rgb(var(--separator)); border-radius: 24px; background: rgb(var(--bg-surface)); box-shadow: 0 12px 40px rgb(var(--text-primary) / .035); }
+.studio-console[data-state='playing'] { border-color: rgb(var(--accent) / .38); }
+.studio-console[data-state='recording'] { border-color: rgb(var(--danger) / .38); }
+.console-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 18px 24px; border-bottom: 1px solid rgb(var(--separator)); }
+.mode-switch { display: flex; gap: 2px; padding: 3px; border-radius: 10px; background: rgb(var(--bg-window)); border: 1px solid rgb(var(--separator) / .7); }
+.mode-btn { min-height: 32px; border: 1px solid transparent; border-radius: 7px; color: rgb(var(--text-secondary)); padding: 5px 10px; font-size: var(--type-meta); font-weight: 500; transition: background-color .15s, color .15s; }
+.mode-btn:not(:disabled):hover { color: rgb(var(--text-primary)); background: rgb(var(--bg-elevated) / .7); }
+.mode-btn[aria-pressed='true'] { color: rgb(var(--text-primary)); background: rgb(var(--bg-elevated)); border-color: rgb(var(--separator)); box-shadow: 0 1px 3px rgb(var(--text-primary) / .05); }
+.mode-btn:disabled { opacity: .55; }
+.waveform-layout { display: grid; min-width: 0; align-items: center; gap: 24px; padding: 28px 24px 20px; }
+.source-video { aspect-ratio: 16 / 9; max-height: 240px; width: 100%; align-self: center; object-fit: contain; border-radius: 12px; background: rgb(var(--bg-window)); }
+.waveform-canvas { position: relative; overflow: hidden; padding: 8px 8px 2px; border-radius: 14px; background: rgb(var(--bg-window)); }
+.waveform-canvas[aria-disabled='true'] { cursor: not-allowed; }
+.waveform-canvas :deep(canvas) { display: block; }
+.waveform-notice { position: absolute; inset: 12px 12px auto; display: flex; justify-content: center; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 8px; color: rgb(var(--text-secondary)); background: rgb(var(--bg-elevated) / .96); pointer-events: none; text-align: center; font-size: var(--type-meta); }
+.source-range { width: 100%; margin-top: 16px; height: 22px; accent-color: rgb(var(--accent)); cursor: pointer; touch-action: pan-y; }
+.source-range:focus-visible { outline-offset: 5px; }
+.source-range:disabled { cursor: not-allowed; opacity: .45; }
+.timeline-labels { display: flex; justify-content: space-between; gap: 12px; margin-top: 4px; color: rgb(var(--text-secondary)); font-size: var(--type-meta); }
+.cue-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px 24px 16px; }
+.cue-tool-active { color: rgb(var(--accent-text)); background: rgb(var(--accent) / .08); border-color: rgb(var(--accent) / .3); }
+.cue-chip { display: inline-flex; align-items: center; gap: 6px; padding: 4px 5px 4px 10px; border-radius: 8px; background: rgb(var(--bg-window)); color: rgb(var(--text-secondary)); font-size: var(--type-meta); }
+.cue-chip[data-upcoming='true'] { color: rgb(var(--accent-text)); background: rgb(var(--accent) / .075); }
+.cue-remove { display: grid; place-items: center; width: 26px; height: 26px; border-radius: 6px; }
+.cue-remove:not(:disabled):hover { background: rgb(var(--accent) / .1); }
+.console-control { display: flex; min-height: 290px; flex-direction: column; align-items: center; justify-content: center; gap: 16px; padding: 28px 24px 32px; border-top: 1px solid rgb(var(--separator)); background: rgb(var(--bg-window) / .54); text-align: center; transition: background-color .3s; }
+.studio-console[data-state='playing'] .console-control { background: rgb(var(--accent) / .045); }
+.studio-console[data-state='recording'] .console-control { background: rgb(var(--danger) / .045); }
+.console-eyebrow { color: rgb(var(--text-tertiary)); font-size: var(--type-meta); font-weight: 500; letter-spacing: .08em; }
+.console-status { display: flex; align-items: center; gap: 12px; min-height: 32px; }
+.console-status-title { color: rgb(var(--text-primary)); font-size: var(--type-title); font-weight: 600; letter-spacing: -.025em; }
+.status-dot { flex-shrink: 0; width: 9px; height: 9px; border-radius: 50%; }
+.playing-dot { background: rgb(var(--accent)); box-shadow: 0 0 0 6px rgb(var(--accent) / .09); }
+.recording-dot { background: rgb(var(--danger)); animation: recording-pulse 1.8s ease-out infinite; }
+.completed-icon { color: rgb(var(--positive)); }
+.recording-meter { display: flex; align-items: center; gap: 20px; height: 36px; }
+.meter-bars { display: flex; height: 36px; align-items: center; gap: 3px; }
+.meter-bars span { width: 3px; border-radius: 2px; background: rgb(var(--danger)); transition: height .08s linear; }
+.recording-time { min-width: 128px; color: rgb(var(--danger)); font-size: var(--type-title); font-variant-numeric: tabular-nums; letter-spacing: -.02em; }
+.console-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 10px; margin-top: 4px; }
+.recording-action { color: rgb(var(--danger)); border-color: rgb(var(--danger) / .3); background: rgb(var(--bg-surface)); }
+.recording-action:not(:disabled):hover { background: rgb(var(--danger) / .07); }
+.console-options { display: flex; flex-wrap: wrap; justify-content: center; gap: 20px; margin-top: 4px; color: rgb(var(--text-secondary)); font-size: var(--type-meta); }
+.console-actions .key { min-width: 36px; margin-left: 6px; font-size: var(--type-meta); line-height: 1.25; }
+.studio-import { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-top: 20px; padding: 12px 2px; }
+@keyframes recording-pulse { 0% { box-shadow: 0 0 0 1px rgb(var(--danger) / .2); } 80%, 100% { box-shadow: 0 0 0 9px rgb(var(--danger) / 0); } }
+@media (max-width: 640px) { .studio-console { border-radius: 18px; } .console-toolbar { padding: 16px; } .waveform-layout { padding: 20px 16px 16px; } .cue-tools { padding-inline: 16px; } .console-control { min-height: 280px; padding: 24px 16px; } .recording-meter { gap: 12px; } }
+@media (prefers-reduced-motion: reduce) { .recording-dot { animation: none; box-shadow: 0 0 0 5px rgb(var(--danger) / .08); } .meter-bars span, .console-control, .mode-btn { transition: none; } }
 </style>

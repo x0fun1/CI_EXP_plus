@@ -13,3 +13,11 @@ export function boundedRecordingEnd(start: number, requestedEnd: number, duratio
   const end = Math.min(requestedEnd, duration, nextCue ?? duration)
   if (Number.isSafeInteger(end) && end > start) return end
 }
+
+export function boundedPracticeSeek(requested: number, latestEnd: number, duration: number, mediaDurationMs: number): number | undefined {
+  if (![requested, latestEnd, duration, mediaDurationMs].every(Number.isFinite) || duration <= 0 || latestEnd < 0) return
+  const minimum = Math.ceil(latestEnd)
+  const maximum = Math.min(Math.floor(duration) - 1, Math.floor(mediaDurationMs) - 1)
+  if (maximum < minimum) return
+  return Math.min(maximum, Math.max(minimum, Math.round(requested)))
+}

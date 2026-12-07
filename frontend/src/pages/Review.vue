@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
 import { AudioLines, ChevronDown, ChevronRight, Download, FileText, LoaderCircle, Mic, Pause, Play, RotateCcw, Settings2, Sparkles, TriangleAlert } from 'lucide-vue-next'
 import { clock, errorText, mergeSegment, services, startReviewProcessing, type AIFeedback, type ASRModelInfo, type LLMProfile, type PromptTemplate, type ReviewProgress, type Segment, type Session } from '../api'
 import RuntimeErrorNotice from '../components/RuntimeErrorNotice.vue'
-import { asrLabel, reviewTrackBounds, reviewTrackKinds, reviewTrackLabel, reviewTrackText, reviewTrackTranscript, type ReviewTrackKind } from '../review_tracks'
+import { asrLabel, reviewTrackBounds, reviewTrackKinds, reviewTrackLabel, reviewTrackMediaTime, reviewTrackPosition, reviewTrackText, reviewTrackTranscript, type ReviewTrackKind } from '../review_tracks'
 import { useVirtualRows } from '../virtual_rows'
 
 const props = defineProps<{ session: Session; suspended?: boolean }>()
@@ -13,6 +13,7 @@ const segmentKeys = shallowRef<string[]>([])
 const segmentIndex = new Map<string, number>()
 const expanded = ref(new Set<string>())
 const reviewList = ref<HTMLElement>()
+const exportMenu = ref<HTMLDetailsElement>()
 const profiles = ref<LLMProfile[]>([])
 const templates = ref<PromptTemplate[]>([])
 const profileID = ref('')
@@ -36,6 +37,7 @@ const position = ref(0)
 const track = ref<{ id: string; kind: ReviewTrackKind; index: number; start: number; end: number }>()
 const playing = ref(false)
 const buffering = ref(false)
+const scrubbing = ref(false)
 let sourceURL = ''
 let active = true
 let mediaRequest: AbortController | undefined
@@ -119,7 +121,7 @@ function reportFor(segment: Segment) {
   return parsed
 }
 
-const { rows: reviewRows, total: reviewHeight } = useVirtualRows(reviewList, () => segmentKeys.value, { size: 250, gap: 16, measure: true })
+const { rows: reviewRows, total: reviewHeight } = useVirtualRows(reviewList, () => segmentKeys.value, { size: 250, gap: 16, measure: true, pinned: () => track.value?.id })
 const visibleSegments = computed(() => reviewRows.value.map(row => {
   const segment = segments.value[row.index]
   return { row, segment, report: reportFor(segment) }
@@ -159,14 +161,29 @@ function pauseTrack() {
 }
 
 function playbackTime() {
-  if (!track.value || !playing.value) return
+  if (!track.value || !playing.value || scrubbing.value) return
   const element = track.value.kind === 'source' ? sourcePlayer.value : targetPlayer.value
   if (!element) return
-  position.value = Math.min(track.value.end - track.value.start, Math.max(0, Math.round(element.currentTime * 1000) - track.value.start))
+  position.value = reviewTrackPosition(Math.round(element.currentTime * 1000) - track.value.start, 0, track.value.end - track.value.start)
   if (element.ended || (track.value.kind === 'source' && element.currentTime * 1000 >= track.value.end)) {
     pauseTrack()
     if (track.value.kind === 'source') element.currentTime = Math.min(element.duration, track.value.end / 1000)
   }
+}
+
+function seekTrack(positionMs: number) {
+  const current = track.value
+  if (!current) return
+  position.value = reviewTrackPosition(positionMs, 0, current.end - current.start)
+  const element = current.kind === 'source' ? sourcePlayer.value : targetPlayer.value
+  if (!element || element.readyState < 1 || buffering.value) return
+  element.currentTime = Math.min(element.duration, reviewTrackMediaTime(position.value, current.start, current.end))
+  playbackTime()
+}
+
+function finishScrubbing() {
+  scrubbing.value = false
+  playbackTime()
 }
 
 function tick() {
@@ -209,6 +226,7 @@ async function playTrack(segment: Segment, kind: ReviewTrackKind) {
   if (previous?.id === segment.id && previous.kind === kind && playing.value) { pauseTrack(); return }
   mediaRequest?.abort()
   pauseTrack()
+  scrubbing.value = false
   error.value = ''
   const request = new AbortController()
   mediaRequest = request
@@ -216,7 +234,7 @@ async function playTrack(segment: Segment, kind: ReviewTrackKind) {
   const element = kind === 'source' ? sourcePlayer.value : targetPlayer.value
   if (!element) return
   const [start, end] = reviewTrackBounds(segment, kind)
-  const previousPosition = previous?.id === segment.id && previous.kind === kind && position.value < end - start ? position.value : 0
+  const previousPosition = previous?.id === segment.id && previous.kind === kind && position.value < end - start ? reviewTrackPosition(position.value, 0, end - start) : 0
   track.value = { id: segment.id, kind, index: segment.seqIndex, start, end }
   position.value = previousPosition
   buffering.value = true
@@ -235,7 +253,7 @@ async function playTrack(segment: Segment, kind: ReviewTrackKind) {
     // Only the selected track can publish a successfully loaded source URL.
     if (kind === 'source') sourceURL = url
     if (start / 1000 >= element.duration) throw new Error('该片段的起始时间超出当前素材时长。')
-    element.currentTime = Math.min(element.duration, (start + previousPosition) / 1000)
+    element.currentTime = Math.min(element.duration, reviewTrackMediaTime(position.value, start, end))
     await element.play()
     if (!isCurrent()) return
     playing.value = true
@@ -292,6 +310,33 @@ async function exportReport(kind: 'mp3' | 'wav' | 'md' | 'merged') {
   finally { exporting.value = false }
 }
 
+function closeExportMenu(restoreFocus = false) {
+  const menu = exportMenu.value
+  if (!menu?.open) return
+  menu.open = false
+  if (restoreFocus) menu.querySelector<HTMLElement>('summary')?.focus()
+}
+
+function exportMenuOutside(event: PointerEvent) {
+  if (event.target instanceof Node && !exportMenu.value?.contains(event.target)) closeExportMenu()
+}
+
+function exportMenuFocusOut(event: FocusEvent) {
+  if (event.relatedTarget instanceof Node && exportMenu.value?.contains(event.relatedTarget)) return
+  queueMicrotask(() => {
+    if (active && !exportMenu.value?.contains(document.activeElement)) closeExportMenu()
+  })
+}
+
+function toggleExportMenu(event: MouseEvent) {
+  if (!segments.value.length || exporting.value) event.preventDefault()
+}
+
+function exportAudio(kind: 'mp3' | 'wav') {
+  closeExportMenu(true)
+  void exportReport(kind)
+}
+
 async function restartPractice() {
   if (restarting.value) return
   restarting.value = true
@@ -305,6 +350,7 @@ async function restartPractice() {
 }
 
 onMounted(async () => {
+  document.addEventListener('pointerdown', exportMenuOutside)
   unsubscribe.push(
     window.runtime.EventsOn<Segment>('asr:updated', upsert),
     window.runtime.EventsOn<Segment>('analysis:updated', upsert),
@@ -336,6 +382,7 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   active = false
+  document.removeEventListener('pointerdown', exportMenuOutside)
   unsubscribe.forEach(off => off())
   mediaRequest?.abort()
   pauseTrack()
@@ -343,22 +390,22 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="page-wrap">
-    <header class="mb-6 flex flex-wrap items-end justify-between gap-4">
-      <div><h1 class="page-title">双轨复盘</h1><p class="muted mt-2">{{ session.title }} <span aria-hidden="true">·</span> {{ segments.length }} 个片段</p></div>
-      <div class="flex flex-wrap gap-2">
-        <button v-if="session.status === 'completed'" type="button" class="btn" :disabled="restarting || suspended" :aria-busy="restarting" @click="restartPractice">
+  <div class="page-wrap review-page">
+    <header class="page-toolbar">
+      <div class="min-w-0"><h1 class="type-title">双轨复盘</h1><p class="type-caption muted mt-2"><span class="max-w-[50vw] truncate align-bottom inline-block" :title="session.title">{{ session.title }}</span><span aria-hidden="true"> · </span>{{ segments.length }} 个片段</p></div>
+      <div class="review-actions">
+        <button v-if="session.status === 'completed'" type="button" class="btn" aria-label="重新练习当前素材" title="重新练习当前素材" :disabled="restarting || suspended" :aria-busy="restarting" @click="restartPractice">
           <LoaderCircle v-if="restarting" :size="16" class="animate-spin" /><RotateCcw v-else :size="16" />重新练习
         </button>
-        <details class="export-menu relative">
-          <summary class="btn list-none" :aria-disabled="!segments.length || exporting"><Download :size="16" />导出音频<ChevronDown :size="14" /></summary>
-          <div class="surface absolute right-0 top-[calc(100%+6px)] z-20 grid min-w-36 gap-1 p-1.5 shadow-lg">
-            <button class="btn-ghost justify-start" type="button" :disabled="!segments.length || exporting" @click="exportReport('mp3'); ($event.currentTarget as HTMLElement).closest('details')?.removeAttribute('open')">导出 MP3</button>
-            <button class="btn-ghost justify-start" type="button" :disabled="!segments.length || exporting" @click="exportReport('wav'); ($event.currentTarget as HTMLElement).closest('details')?.removeAttribute('open')">导出 WAV</button>
+        <details ref="exportMenu" class="export-menu relative" @keydown.esc.prevent.stop="closeExportMenu(true)" @focusout="exportMenuFocusOut">
+          <summary class="btn list-none" aria-label="选择音频导出格式" title="选择音频导出格式" :aria-disabled="!segments.length || exporting" @click="toggleExportMenu"><Download :size="16" />导出音频<ChevronDown :size="14" /></summary>
+          <div class="export-options surface absolute right-0 top-[calc(100%+6px)] z-20 grid min-w-36 gap-1 p-1.5 shadow-lg">
+            <button class="btn-ghost justify-start" type="button" :disabled="!segments.length || exporting" @click="exportAudio('mp3')">导出 MP3</button>
+            <button class="btn-ghost justify-start" type="button" :disabled="!segments.length || exporting" @click="exportAudio('wav')">导出 WAV</button>
           </div>
         </details>
-        <button v-if="merged" type="button" class="btn" :disabled="exporting" @click="exportReport('merged')"><Download :size="16" />导出原译融合音频</button>
-        <button type="button" class="btn" :disabled="!segments.length || exporting" @click="exportReport('md')"><FileText :size="16" />导出 Markdown</button>
+        <button v-if="merged" type="button" class="btn" aria-label="导出原译融合音频" title="导出原译融合音频" :disabled="exporting" @click="exportReport('merged')"><Download :size="16" />导出原译融合音频</button>
+        <button type="button" class="btn" aria-label="导出 Markdown 复盘文档" title="导出 Markdown 复盘文档" :disabled="!segments.length || exporting" @click="exportReport('md')"><FileText :size="16" />导出 Markdown</button>
       </div>
     </header>
 
@@ -366,94 +413,95 @@ onBeforeUnmount(() => {
     <p v-if="exporting" class="notice-info mb-4" role="status"><LoaderCircle :size="17" class="shrink-0 animate-spin" />正在导出…</p>
     <p v-if="exportPath" class="notice-info mb-4" role="status"><Download :size="17" class="shrink-0" />已导出到 {{ exportPath }}</p>
 
-    <section v-if="session.status === 'completed' && segments.length" class="surface mb-5 grid gap-4 p-4 sm:p-5" aria-labelledby="review-asr-title">
-      <div class="flex flex-wrap items-start justify-between gap-3">
-        <div class="flex flex-col gap-2.5">
-          <h2 id="review-asr-title" class="flex items-center gap-2 font-semibold"><AudioLines :size="18" class="accent" />统一语音识别</h2>
-          <div class="flex flex-wrap items-center gap-1.5">
-            <span class="pill" :class="merged ? 'pill-green' : stage === 'merging_audio' ? 'pill-indigo' : ''">融合音频</span>
-            <ChevronRight :size="14" class="quiet" />
-            <span class="pill" :class="stage === 'completed' ? 'pill-green' : stage === 'transcribing' ? 'pill-indigo' : ''">语音识别</span>
-          </div>
-        </div>
-        <button v-if="needsModel" type="button" class="btn-primary" :disabled="suspended" @click="emit('asrSettings')"><Settings2 :size="16" />{{ hasInstalledModel ? '选择模型' : '前往一键下载' }}</button>
-        <button v-else type="button" class="btn" :disabled="processing || suspended || !!busy || !!batch" @click="transcribe">
+    <section v-if="session.status === 'completed' && segments.length" class="pipeline-card" aria-labelledby="review-asr-title">
+      <div class="pipeline-heading">
+        <div><p class="type-meta">复盘准备</p><h2 id="review-asr-title" class="type-section mt-1">融合音频与统一识别</h2></div>
+        <button v-if="needsModel" type="button" class="btn-primary" :aria-label="hasInstalledModel ? '选择语音识别模型' : '前往下载语音识别模型'" :title="hasInstalledModel ? '选择语音识别模型' : '前往下载语音识别模型'" :disabled="suspended" @click="emit('asrSettings')"><Settings2 :size="16" />{{ hasInstalledModel ? '选择模型' : '前往一键下载' }}</button>
+        <button v-else type="button" class="btn" :aria-label="processing ? '语音识别处理中' : rerun ? '重新识别全部片段' : '开始识别全部片段'" :title="processing ? '语音识别处理中' : rerun ? '重新识别全部片段' : '开始识别全部片段'" :disabled="processing || suspended || !!busy || !!batch" @click="transcribe">
           <LoaderCircle v-if="processing" :size="16" class="animate-spin" /><RotateCcw v-else-if="rerun" :size="16" /><Play v-else :size="16" />{{ processing ? '处理中…' : rerun ? '重新识别' : '开始识别' }}
         </button>
       </div>
-      <div class="grid gap-2 text-sm" role="status">
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <span class="muted">{{ progressText }}</span>
-          <span v-if="stage === 'merging_audio' || stage === 'transcribing' || stage === 'completed'" class="number quiet text-xs">{{ percent }}%<template v-if="stage !== 'merging_audio' && reviewProgress?.totalSegments"> · {{ reviewProgress.completedSegments }}/{{ reviewProgress.totalSegments }} 段</template></span>
+      <div class="pipeline-steps" aria-label="复盘准备阶段">
+        <div class="pipeline-step" :data-state="merged ? 'complete' : stage === 'merging_audio' ? 'active' : 'pending'">
+          <span class="pipeline-index number">01</span><span><strong>融合音频</strong><small>原文与译文对齐</small></span>
         </div>
-        <progress v-if="processing || stage === 'completed'" class="h-2 w-full accent-indigo-500" :value="stage === 'idle' || (stage === 'merging_audio' && percent === 0) ? undefined : percent" max="100" aria-label="复盘识别进度"></progress>
+        <span class="pipeline-connector" aria-hidden="true"></span>
+        <div class="pipeline-step" :data-state="stage === 'completed' ? 'complete' : stage === 'transcribing' ? 'active' : 'pending'">
+          <span class="pipeline-index number">02</span><span><strong>语音识别</strong><small>{{ reviewProgress?.modelName || activeModel?.name || '本地 ASR 模型' }}</small></span>
+        </div>
+      </div>
+      <div v-if="processing || stage === 'completed'" class="pipeline-status" role="status" aria-live="polite">
+        <div class="pipeline-status-copy"><span>{{ progressText }}</span><span class="pipeline-count number">{{ stage === 'merging_audio' ? `${percent}%` : `${reviewProgress?.completedSegments ?? 0}/${reviewProgress?.totalSegments ?? segments.length} 段` }}</span></div>
+        <div class="progress-track" :class="{ 'progress-indeterminate': stage === 'merging_audio' && percent === 0 }" role="progressbar" aria-label="复盘识别进度" aria-valuemin="0" aria-valuemax="100" :aria-valuenow="stage === 'merging_audio' && percent === 0 ? undefined : percent" :aria-valuetext="stage === 'merging_audio' && percent === 0 ? '正在准备融合音频' : `${percent}%`">
+          <span class="progress-fill" :style="{ width: `${stage === 'merging_audio' && percent === 0 ? 30 : percent}%` }"></span>
+        </div>
       </div>
       <RuntimeErrorNotice v-if="reviewError || reviewProgress?.errorMsg" :message="reviewError || reviewProgress?.errorMsg" />
     </section>
     <p v-else-if="segments.length" class="notice-info mb-5" role="status"><AudioLines :size="17" class="mt-0.5 shrink-0" />结束练习后可生成原译融合音频并识别文稿。</p>
 
-    <section class="surface mb-5 grid gap-4 p-4 sm:p-5" aria-label="AI 诊断工具栏">
+    <section class="ai-toolbar" aria-label="AI 诊断工具栏">
+      <div class="ai-toolbar-heading"><div><p class="type-meta">诊断工具</p><h2 class="type-section mt-1">AI 全文诊断</h2></div><p class="type-caption muted">音频与诊断结果保存在本地</p></div>
       <div class="flex flex-wrap items-end gap-3">
-        <label class="form-label min-w-[152px] flex-1 text-xs">大语言模型<select v-model="profileID" class="field text-sm" :disabled="!!busy || !!batch || !profiles.length"><option value="" disabled>未配置模型</option><option v-for="item in profiles" :key="item.id" :value="item.id">{{ item.name }}</option></select></label>
-        <label class="form-label min-w-[152px] flex-1 text-xs">提示词模板<select v-model="templateID" class="field text-sm" :disabled="!!busy || !!batch || !templates.length"><option value="" disabled>未配置模板</option><option v-for="item in templates" :key="item.id" :value="item.id">{{ item.name }}</option></select></label>
-        <button v-if="profiles.length && templates.length" type="button" class="btn-primary min-h-[41px]" :disabled="!profileID || !templateID || !analyzable.length || !!busy || !!batch || processing || suspended" @click="analyze()"><LoaderCircle v-if="batch" :size="17" class="animate-spin" /><Sparkles v-else :size="17" />{{ batch ? `诊断中 ${batch.current}/${batch.total}` : 'AI 全文诊断' }}</button>
-        <button v-else type="button" class="btn-primary min-h-[41px]" @click="emit('profiles')"><Settings2 :size="16" />配置诊断模型</button>
+        <label class="form-label min-w-[152px] flex-1 type-meta">大语言模型<select v-model="profileID" class="field type-caption" :disabled="!!busy || !!batch || !profiles.length"><option value="" disabled>未配置模型</option><option v-for="item in profiles" :key="item.id" :value="item.id">{{ item.name }}</option></select></label>
+        <label class="form-label min-w-[152px] flex-1 type-meta">提示词模板<select v-model="templateID" class="field type-caption" :disabled="!!busy || !!batch || !templates.length"><option value="" disabled>未配置模板</option><option v-for="item in templates" :key="item.id" :value="item.id">{{ item.name }}</option></select></label>
+        <button v-if="profiles.length && templates.length" type="button" class="btn-primary min-h-[41px]" title="使用所选模型诊断全部片段" :disabled="!profileID || !templateID || !analyzable.length || !!busy || !!batch || processing || suspended" @click="analyze()"><LoaderCircle v-if="batch" :size="17" class="animate-spin" /><Sparkles v-else :size="17" />{{ batch ? `诊断中 ${batch.current}/${batch.total}` : 'AI 全文诊断' }}</button>
+        <button v-else type="button" class="btn-primary min-h-[41px]" title="配置 AI 诊断模型" @click="emit('profiles')"><Settings2 :size="16" />配置诊断模型</button>
       </div>
-      <p v-if="batchMessage" class="muted text-xs" role="status">{{ batchMessage }}</p>
-      <p v-else-if="!loading && segments.length && !analyzable.length" class="quiet text-xs">原文与译文均有识别文本后，即可开始 AI 诊断。</p>
+      <p class="ai-connection-note type-caption muted">AI 诊断会将本段原文、译文及上下文发送至所选模型接口；使用远程接口时需要联网。</p>
+      <p v-if="batchMessage" class="muted type-caption" role="status">{{ batchMessage }}</p>
+      <p v-else-if="!loading && segments.length && !analyzable.length" class="quiet type-caption">原文与译文均有识别文本后，即可开始 AI 诊断。</p>
     </section>
 
-    <section v-show="track" class="surface mb-5 overflow-hidden" aria-label="正在回听">
-      <div class="flex flex-wrap items-center gap-3 px-4 py-3">
-        <button type="button" class="icon-btn" :aria-label="playing ? '暂停回听' : '继续回听'" :disabled="buffering" @click="togglePlayback">
-          <LoaderCircle v-if="buffering" :size="19" class="animate-spin" /><Pause v-else-if="playing" :size="19" /><Play v-else :size="19" />
-        </button>
-        <span class="font-medium">片段 {{ track?.index }} · {{ track?.kind === 'source' ? '原文' : '译文' }}</span>
-        <progress class="h-1.5 min-w-[80px] flex-1 accent-indigo-500" :value="position" :max="track ? track.end - track.start : 1" aria-label="回听进度"></progress>
-        <span class="number quiet text-xs">{{ clock(position, true) }} / {{ clock(track ? track.end - track.start : 0, true) }}</span>
-      </div>
-      <video v-if="session.mediaType === 'video'" v-show="track?.kind === 'source'" ref="sourcePlayer" class="max-h-72 w-full bg-black" preload="none" playsinline @timeupdate="playbackTime" @ended="playbackTime"></video>
+    <div :class="session.mediaType === 'video' && track?.kind === 'source' ? 'video-playback' : 'media-playback-hidden'">
+      <video v-if="session.mediaType === 'video'" ref="sourcePlayer" class="review-video" preload="none" playsinline aria-label="正在回放原文视频" @timeupdate="playbackTime" @ended="playbackTime"></video>
       <audio v-else ref="sourcePlayer" preload="none" @timeupdate="playbackTime" @ended="playbackTime"></audio>
       <audio ref="targetPlayer" preload="none" @timeupdate="playbackTime" @ended="playbackTime"></audio>
-    </section>
+    </div>
 
     <div v-if="loading" class="surface quiet flex min-h-32 items-center justify-center gap-2"><LoaderCircle :size="18" class="animate-spin" />正在读取复盘片段</div>
-    <div v-else-if="!segments.length" class="surface flex flex-col items-start gap-4 p-7"><p class="muted">本场练习还没有录音片段。</p><button class="btn-primary" type="button" @click="emit('studio')"><Mic :size="16" />返回练习室</button></div>
+    <div v-else-if="!segments.length" class="surface flex flex-col items-start gap-4 p-7"><p class="muted">本场练习还没有录音片段。</p><button class="btn-primary" type="button" aria-label="返回交传练习室" title="返回交传练习室" @click="emit('studio')"><Mic :size="16" />返回练习室</button></div>
     <div v-else ref="reviewList" class="relative [overflow-anchor:none]" role="list" aria-label="复盘片段" :style="{ height: `${reviewHeight}px` }">
-      <article v-for="{ row, segment, report } in visibleSegments" :key="row.key" class="surface absolute inset-x-0 min-w-0 overflow-hidden"
-        role="listitem" :style="{ top: `${row.top}px` }" :data-virtual-row="row.key" :aria-posinset="row.index + 1" :aria-setsize="segments.length">
-        <header class="divider flex flex-wrap items-center justify-between gap-2 border-b px-4 py-3.5 sm:px-5">
-          <div class="flex items-center gap-2.5"><h2 class="font-semibold">片段 <span class="number">{{ String(segment.seqIndex).padStart(2, '0') }}</span></h2><span class="pill" :class="segment.asrStatus === 'done' ? 'pill-green' : segment.asrStatus === 'failed' ? 'pill-rose' : 'pill-indigo'">{{ asrLabel[segment.asrStatus] }}</span></div>
-          <button v-if="canAnalyze(segment) && profileID && templateID" type="button" class="btn-ghost" :disabled="!!busy || !!batch || processing || suspended" @click="analyze(segment)">
+      <article v-for="{ row, segment, report } in visibleSegments" :key="row.key" class="review-card surface absolute inset-x-0 min-w-0 overflow-hidden"
+        role="listitem" :style="{ top: `${row.top}px` }" :data-virtual-row="row.key" :data-playing="track?.id === segment.id" :aria-posinset="row.index + 1" :aria-setsize="segments.length">
+        <div v-if="track?.id === segment.id" class="review-player" aria-label="当前片段回听控制">
+          <button type="button" class="review-play-button" :aria-label="playing ? '暂停回听' : '继续回听'" :title="playing ? '暂停回听' : '继续回听'" :disabled="buffering" @click="togglePlayback">
+            <LoaderCircle v-if="buffering" :size="18" class="animate-spin" /><Pause v-else-if="playing" :size="18" /><Play v-else :size="18" />
+          </button>
+          <span class="review-play-source">{{ reviewTrackLabel[track.kind] }}<small>片段 {{ String(track.index).padStart(2, '0') }}</small></span>
+          <input type="range" class="review-range" :value="position" min="0" :max="Math.max(1, track.end - track.start)" :aria-label="`${reviewTrackLabel[track.kind]}回听进度`" @pointerdown="scrubbing = true" @pointerup="finishScrubbing" @pointercancel="finishScrubbing" @input="seekTrack(Number(($event.target as HTMLInputElement).value))" @change="finishScrubbing" @blur="finishScrubbing">
+          <span class="review-clock number" aria-live="off">{{ clock(position, true) }} <span aria-hidden="true">/</span> {{ clock(track.end - track.start, true) }}</span>
+        </div>
+        <header class="review-card-heading">
+          <div class="flex flex-wrap items-center gap-2.5"><h2 class="type-section">片段 <span class="number">{{ String(segment.seqIndex).padStart(2, '0') }}</span></h2><span class="pill" :class="segment.asrStatus === 'done' ? 'pill-green' : segment.asrStatus === 'failed' ? 'pill-rose' : 'pill-indigo'">{{ asrLabel[segment.asrStatus] }}</span></div>
+          <button v-if="canAnalyze(segment) && profileID && templateID" type="button" class="btn-ghost" :title="report ? '重新运行本段 AI 诊断' : '运行本段 AI 诊断'" :disabled="!!busy || !!batch || processing || suspended" @click="analyze(segment)">
             <LoaderCircle v-if="busy === segment.id" :size="15" class="animate-spin" /><RotateCcw v-else-if="report" :size="15" /><Sparkles v-else :size="15" />{{ busy === segment.id ? '诊断中…' : report ? '重新诊断' : '诊断本段' }}
           </button>
         </header>
-        <button v-for="kind in reviewTrackKinds" :key="kind" type="button" class="track" :class="kind === 'source' ? 'divider border-b' : ''"
-          :aria-label="`回听片段 ${segment.seqIndex} ${reviewTrackLabel[kind]}`" :disabled="kind === 'target' && !segment.targetAudioPath"
+        <button v-for="kind in reviewTrackKinds" :key="kind" type="button" class="review-track"
+          :aria-label="`回听片段 ${segment.seqIndex} ${reviewTrackLabel[kind]}`" :title="`回听片段 ${segment.seqIndex} ${reviewTrackLabel[kind]}`" :disabled="kind === 'target' && !segment.targetAudioPath"
           :data-current="track?.id === segment.id && track.kind === kind" @click="playTrack(segment, kind)">
-          <span class="flex items-center gap-2.5">
+          <span class="review-track-label">
             <span class="track-icon"><Pause v-if="playing && track?.id === segment.id && track.kind === kind" :size="15" /><Play v-else :size="15" /></span>
-            <span>
-              <span class="flex items-center gap-1.5 font-semibold"><AudioLines v-if="kind === 'source'" :size="13" /><Mic v-else :size="13" />{{ reviewTrackLabel[kind] }}</span>
-              <span class="number quiet mt-1 block text-[11px]">{{ kind === 'source' ? `${clock(segment.sourceStartMs, true)} – ${clock(segment.sourceEndMs, true)}` : clock(segment.targetDurationMs, true) }}</span>
-            </span>
+            <span class="review-track-name"><span>{{ reviewTrackLabel[kind] }}</span><small class="number">{{ kind === 'source' ? `${clock(segment.sourceStartMs, true)} – ${clock(segment.sourceEndMs, true)}` : clock(segment.targetDurationMs, true) }}</small></span>
           </span>
-          <span class="min-w-0 whitespace-pre-wrap break-words leading-relaxed" :class="reviewTrackText(segment, kind) ? '' : 'quiet'">{{ reviewTrackTranscript(segment, kind) }}</span>
+          <span class="review-copy" :class="reviewTrackText(segment, kind) ? '' : 'quiet'">{{ reviewTrackTranscript(segment, kind) }}</span>
         </button>
         <p v-if="analysisErrors[segment.id]" class="notice-error mx-4 my-3 sm:mx-5" role="alert"><TriangleAlert :size="16" class="mt-0.5 shrink-0" />{{ analysisErrors[segment.id] }}</p>
-        <details v-if="report" class="report divider border-t bg-[rgb(var(--subtle))]" :open="expanded.has(segment.id)" @toggle="toggleReport(segment.id, $event)">
-          <summary class="flex cursor-pointer list-none flex-wrap items-center gap-2 px-4 py-3 sm:px-5">
-            <Sparkles :size="16" class="accent" /><span class="mr-1 font-semibold">AI 诊断</span><span class="pill pill-indigo number">{{ report.score }}/100</span><span class="pill pill-amber">漏译 {{ report.omissions.length }}</span><span class="pill pill-rose">错译 {{ report.mistranslations.length }}</span><span class="pill pill-green">表达 {{ report.deliverySuggestions.length }}</span><ChevronDown :size="16" class="chevron quiet ml-auto" />
+        <details v-if="report" class="report" :open="expanded.has(segment.id)" @toggle="toggleReport(segment.id, $event)">
+          <summary class="report-summary">
+            <Sparkles :size="16" class="accent" /><span class="font-semibold">AI 诊断</span><span class="report-origin">模型建议</span><span class="feedback-badge feedback-badge--accent number">{{ report.score }}/100</span><span class="feedback-badge feedback-badge--warning">漏译 {{ report.omissions.length }}</span><span class="feedback-badge feedback-badge--danger">错译 {{ report.mistranslations.length }}</span><span class="feedback-badge feedback-badge--positive">表达 {{ report.deliverySuggestions.length }}</span><ChevronDown :size="16" class="chevron quiet ml-auto" />
           </summary>
-          <div v-if="expanded.has(segment.id)" class="grid gap-4 px-4 pb-5 sm:px-5">
-            <template v-for="group in [{ title: '漏译', items: report.omissions, tone: 'pill-amber' }, { title: '错译与偏差', items: report.mistranslations, tone: 'pill-rose' }]" :key="group.title">
-              <section v-if="group.items.length" class="rounded-xl bg-[rgb(var(--surface))] p-4">
-                <h3 class="pill mb-2.5" :class="group.tone">{{ group.title }}</h3>
-                <ul class="grid gap-2.5"><li v-for="(issue, index) in group.items" :key="index" class="divider break-words border-b pb-2.5 leading-relaxed last:border-none last:pb-0"><p v-if="issue.sourceSnippet" class="muted text-xs">原文 · {{ issue.sourceSnippet }}</p><p v-if="issue.targetSnippet" class="muted text-xs">译文 · {{ issue.targetSnippet }}</p><p class="mt-1 whitespace-pre-wrap">{{ issue.explanation }}</p></li></ul>
+          <div v-if="expanded.has(segment.id)" class="report-content">
+            <p class="report-attribution"><Sparkles :size="14" />由 AI 根据本段原文、译文及上下文生成，可能存在偏差，仅供练习参考。</p>
+            <template v-for="group in [{ title: '漏译', items: report.omissions, tone: 'warning' }, { title: '错译与偏差', items: report.mistranslations, tone: 'danger' }]" :key="group.title">
+              <section v-if="group.items.length" class="feedback-group" :data-tone="group.tone">
+                <h3 class="feedback-heading">{{ group.title }}</h3>
+                <ul class="feedback-list"><li v-for="(issue, index) in group.items" :key="index" class="feedback-item" :data-tone="group.tone"><p v-if="issue.sourceSnippet" class="feedback-snippet">原文 · {{ issue.sourceSnippet }}</p><p v-if="issue.targetSnippet" class="feedback-snippet">译文 · {{ issue.targetSnippet }}</p><p class="feedback-copy">{{ issue.explanation }}</p></li></ul>
               </section>
             </template>
-            <section v-if="report.deliverySuggestions.length" class="rounded-xl bg-[rgb(var(--surface))] p-4"><h3 class="pill pill-green mb-2.5">表达与流畅度</h3><ul class="list-disc space-y-1.5 break-words pl-5 leading-relaxed"><li v-for="(item, index) in report.deliverySuggestions" :key="index">{{ item }}</li></ul></section>
-            <section class="rounded-xl bg-[rgb(var(--surface))] p-4"><h3 class="pill pill-green mb-2.5">参考译文</h3><p class="whitespace-pre-wrap break-words leading-relaxed">{{ report.referenceTranslation }}</p></section>
+            <section v-if="report.deliverySuggestions.length" class="feedback-group" data-tone="positive"><h3 class="feedback-heading">表达与流畅度</h3><ul class="feedback-list"><li v-for="(item, index) in report.deliverySuggestions" :key="index" class="feedback-item" data-tone="positive">{{ item }}</li></ul></section>
+            <section class="feedback-group" data-tone="accent"><h3 class="feedback-heading">参考译文</h3><p class="reference-copy">{{ report.referenceTranslation }}</p></section>
           </div>
         </details>
       </article>
@@ -462,10 +510,106 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.track { display: grid; width: 100%; grid-template-columns: 162px minmax(0, 1fr); align-items: start; gap: 14px; padding: 14px 20px; text-align: left; transition: background-color .15s; }
-.track:not(:disabled):hover, .track[data-current='true'] { background: rgb(var(--accent) / .08); }
-.track-icon { display: inline-grid; place-items: center; width: 30px; height: 30px; flex-shrink: 0; border-radius: 7px; color: rgb(var(--accent-text)); background: rgb(var(--accent) / .12); }
+.review-page { --type-body: .9375rem; max-width: 1040px; }
+.review-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
+.review-actions .btn, .review-actions summary { max-width: 100%; }
+.export-options { max-width: min(280px, calc(100vw - 48px)); }
+.pipeline-card, .ai-toolbar { display: grid; gap: 18px; margin-bottom: 20px; padding: 20px; border: 1px solid rgb(var(--separator)); border-radius: 16px; background: rgb(var(--bg-surface)); }
+.pipeline-heading, .ai-toolbar-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+.pipeline-steps { display: grid; grid-template-columns: minmax(0, 1fr) minmax(24px, .16fr) minmax(0, 1fr); align-items: center; gap: 12px; }
+.pipeline-step { display: flex; min-width: 0; align-items: center; gap: 11px; color: rgb(var(--text-tertiary)); }
+.pipeline-step strong, .pipeline-step small { display: block; }
+.pipeline-step strong { color: rgb(var(--text-secondary)); font-size: var(--type-meta); font-weight: 600; }
+.pipeline-step > span:last-child { min-width: 0; }
+.pipeline-step small { margin-top: 2px; color: rgb(var(--text-tertiary)); font-size: var(--type-meta); line-height: 1.4; overflow-wrap: anywhere; }
+.pipeline-index { display: grid; width: 34px; height: 34px; flex: 0 0 auto; place-items: center; border: 1px solid rgb(var(--separator)); border-radius: 10px; background: rgb(var(--bg-window)); color: rgb(var(--text-tertiary)); font-size: var(--type-meta); }
+.pipeline-step[data-state='active'] .pipeline-index { border-color: rgb(var(--accent) / .3); background: rgb(var(--accent) / .1); color: rgb(var(--accent-text)); }
+.pipeline-step[data-state='active'] strong { color: rgb(var(--accent-text)); }
+.pipeline-step[data-state='complete'] .pipeline-index { border-color: rgb(var(--positive) / .28); background: rgb(var(--positive) / .09); color: rgb(var(--positive)); }
+.pipeline-step[data-state='complete'] strong { color: rgb(var(--positive)); }
+.pipeline-connector { height: 1px; background: rgb(var(--separator)); }
+.pipeline-status { display: grid; gap: 8px; }
+.pipeline-status-copy { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 8px; color: rgb(var(--text-secondary)); font-size: var(--type-meta); }
+.pipeline-count { color: rgb(var(--text-tertiary)); font-size: var(--type-meta); }
+.pipeline-status .progress-track { height: 6px; }
+.pipeline-status .progress-fill { display: block; }
+.progress-indeterminate .progress-fill { animation: review-progress 1.1s ease-in-out infinite alternate; }
+.ai-toolbar { gap: 14px; background: rgb(var(--bg-window)); }
+.ai-toolbar-heading { align-items: baseline; }
+.ai-connection-note { max-width: 76ch; }
+.review-card { border-radius: 16px; border-color: rgb(var(--separator)); box-shadow: 0 1px 2px rgb(var(--text-primary) / .025); transition: border-color .16s, box-shadow .16s; }
+.review-card[data-playing='true'] { border-color: rgb(var(--accent) / .55); box-shadow: 0 0 0 2px rgb(var(--accent) / .08), 0 8px 24px rgb(var(--text-primary) / .045); }
+.review-card-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 12px 20px; border-bottom: 1px solid rgb(var(--separator) / .72); }
+.review-card-heading .pill { font-size: var(--type-meta); }
+.review-player { display: grid; grid-template-columns: 36px minmax(80px, 110px) minmax(80px, 1fr) auto; align-items: center; gap: 12px; padding: 10px 18px; border-bottom: 1px solid rgb(var(--separator) / .7); background: rgb(var(--accent) / .045); }
+.review-play-button { display: grid; width: 34px; height: 34px; place-items: center; border: 1px solid rgb(var(--accent) / .22); border-radius: 10px; background: rgb(var(--bg-surface)); color: rgb(var(--accent-text)); transition: background-color .15s, border-color .15s; }
+.review-play-button:not(:disabled):hover { border-color: rgb(var(--accent) / .42); background: rgb(var(--accent) / .08); }
+.review-play-source { min-width: 0; color: rgb(var(--text-primary)); font-size: var(--type-meta); font-weight: 600; }
+.review-play-source small { display: block; margin-top: 1px; color: rgb(var(--text-tertiary)); font-size: var(--type-meta); font-weight: 500; }
+.review-range { width: 100%; height: 20px; accent-color: rgb(var(--accent)); }
+.review-clock { color: rgb(var(--text-secondary)); font-size: var(--type-meta); white-space: nowrap; }
+.review-track { display: grid; width: 100%; grid-template-columns: 220px minmax(0, 1fr); align-items: start; gap: 16px; padding: 14px 20px; border: 0; border-left: 3px solid transparent; background: transparent; color: rgb(var(--text-primary)); text-align: left; transition: background-color .15s, border-color .15s; }
+.review-track:not(:disabled):hover { background: rgb(var(--bg-window)); }
+.review-track[data-current='true'] { border-left-color: rgb(var(--accent)); background: rgb(var(--accent) / .075); }
+.review-track:disabled { cursor: not-allowed; opacity: .55; }
+.review-track-label { display: flex; min-width: 0; align-items: center; gap: 10px; }
+.track-icon { display: grid; width: 32px; height: 32px; flex: 0 0 auto; place-items: center; border: 1px solid rgb(var(--separator) / .7); border-radius: 10px; background: rgb(var(--bg-window)); color: rgb(var(--text-secondary)); }
+.review-track[data-current='true'] .track-icon { border-color: rgb(var(--accent) / .22); background: rgb(var(--accent) / .1); color: rgb(var(--accent-text)); }
+.review-track-name { min-width: 0; color: rgb(var(--text-primary)); font-size: var(--type-meta); font-weight: 600; }
+.review-track-name small { display: block; margin-top: 2px; color: rgb(var(--text-tertiary)); font-size: var(--type-meta); font-weight: 400; line-height: 1.5; overflow-wrap: anywhere; }
+.review-copy { max-width: 72ch; min-width: 0; color: rgb(var(--text-primary)); font-size: var(--type-body); line-height: 1.75; white-space: pre-wrap; overflow-wrap: anywhere; }
+.report { border-top: 1px solid rgb(var(--separator) / .72); }
+.report-summary { display: flex; min-height: 48px; flex-wrap: wrap; align-items: center; gap: 7px; padding: 10px 18px; cursor: pointer; list-style: none; }
+.report-summary::-webkit-details-marker { display: none; }
+.report-summary:focus-visible { outline-offset: -3px; }
+.report-origin { margin-right: 2px; color: rgb(var(--text-tertiary)); font-size: var(--type-meta); font-weight: 500; }
+.feedback-badge { display: inline-flex; align-items: center; border: 1px solid transparent; border-radius: 7px; padding: 2px 7px; font-size: var(--type-meta); line-height: 1.5; white-space: nowrap; }
+.feedback-badge--accent { border-color: rgb(var(--accent) / .14); background: rgb(var(--accent) / .07); color: rgb(var(--accent-text)); }
+.feedback-badge--warning { border-color: rgb(var(--warning) / .15); background: rgb(var(--warning) / .07); color: rgb(var(--warning)); }
+.feedback-badge--danger { border-color: rgb(var(--danger) / .14); background: rgb(var(--danger) / .065); color: rgb(var(--danger)); }
+.feedback-badge--positive { border-color: rgb(var(--positive) / .14); background: rgb(var(--positive) / .07); color: rgb(var(--positive)); }
+.chevron { transition: transform .15s; }
 .report[open] .chevron { transform: rotate(180deg); }
-.export-menu summary::-webkit-details-marker, .report summary::-webkit-details-marker { display: none; }
-@media (max-width: 700px) { .track { grid-template-columns: 1fr; gap: 8px; } }
+.report-content { display: grid; gap: 14px; padding: 0 20px 18px; }
+.report-attribution { display: flex; align-items: flex-start; gap: 7px; color: rgb(var(--text-tertiary)); font-size: var(--type-meta); line-height: 1.55; }
+.report-attribution svg { margin-top: 3px; }
+.feedback-group { position: relative; display: grid; gap: 8px; padding: 11px 14px; border: 1px solid rgb(var(--separator) / .72); border-radius: 10px; background: rgb(var(--bg-window) / .45); }
+.feedback-group::before { position: absolute; inset: 8px auto 8px 0; width: 2px; border-radius: 2px; background: rgb(var(--accent)); content: ''; }
+.feedback-group[data-tone='warning']::before, .feedback-item[data-tone='warning']::before { background: rgb(var(--warning)); }
+.feedback-group[data-tone='danger']::before, .feedback-item[data-tone='danger']::before { background: rgb(var(--danger)); }
+.feedback-group[data-tone='positive']::before, .feedback-item[data-tone='positive']::before { background: rgb(var(--positive)); }
+.feedback-heading { color: rgb(var(--text-secondary)); font-size: var(--type-meta); font-weight: 600; }
+.feedback-list { display: grid; gap: 7px; padding: 0; list-style: none; }
+.feedback-item { position: relative; display: grid; gap: 4px; padding: 8px 10px 8px 12px; border-radius: 7px; background: rgb(var(--bg-surface)); color: rgb(var(--text-secondary)); font-size: var(--type-body); line-height: 1.65; overflow-wrap: anywhere; }
+.feedback-item::before { position: absolute; inset: 7px auto 7px 0; width: 2px; border-radius: 2px; background: rgb(var(--accent) / .55); content: ''; }
+.feedback-snippet { color: rgb(var(--text-tertiary)); font-size: var(--type-meta); }
+.feedback-copy { color: rgb(var(--text-primary)); }
+.reference-copy { max-width: 72ch; color: rgb(var(--text-primary)); font-size: var(--type-body); line-height: 1.75; white-space: pre-wrap; overflow-wrap: anywhere; }
+.export-menu summary::-webkit-details-marker { display: none; }
+.media-playback-hidden { position: fixed; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.video-playback { margin-bottom: 18px; overflow: hidden; border: 1px solid rgb(var(--separator)); border-radius: 14px; background: rgb(var(--bg-window)); }
+.review-video { display: block; width: 100%; max-height: 360px; background: rgb(var(--bg-window)); object-fit: contain; }
+@keyframes review-progress { from { transform: translateX(-100%); } to { transform: translateX(300%); } }
+@media (max-width: 700px) {
+  .review-actions { justify-content: flex-start; }
+  .pipeline-card, .ai-toolbar { padding: 16px; }
+  .review-player { grid-template-columns: 36px minmax(0, 1fr) auto; }
+  .review-range { grid-column: 2 / -1; grid-row: 2; }
+  .review-track { grid-template-columns: 1fr; gap: 8px; padding: 12px 15px; }
+  .review-track-label { padding-left: 1px; }
+  .review-copy { padding-left: 43px; }
+  .report-summary { padding-inline: 14px; }
+  .report-content { padding-inline: 14px; }
+}
+@media (max-width: 420px) {
+  .pipeline-steps { grid-template-columns: minmax(0, 1fr) 18px minmax(0, 1fr); gap: 7px; }
+  .pipeline-step { gap: 7px; }
+  .pipeline-index { width: 29px; height: 29px; border-radius: 8px; }
+  .review-player { gap: 9px; padding-inline: 14px; }
+  .review-clock { font-size: var(--type-meta); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .review-card, .review-play-button, .chevron { transition: none; }
+  .progress-indeterminate .progress-fill { animation: none; width: 34% !important; }
+}
 </style>

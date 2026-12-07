@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { Archive, AudioLines, ChevronRight, Clock3, Film, Layers3, LoaderCircle, Play, Search, Trash2 } from 'lucide-vue-next'
+import { Archive, AudioLines, ChevronRight, Clock3, Film, FolderOpen, Layers3, LoaderCircle, Play, Search, Trash2 } from 'lucide-vue-next'
 import { clock, errorText, services, sessionLabel, type SessionSummary } from '../api'
 import ImportZone from '../components/ImportZone.vue'
 import RuntimeErrorNotice from '../components/RuntimeErrorNotice.vue'
@@ -52,9 +52,9 @@ onMounted(refresh)
 
 <template>
   <div class="page-wrap">
-    <header class="mb-6">
+    <header class="page-toolbar">
       <h1 class="page-title">练习工作台</h1>
-      <p class="muted mt-2">导入一段素材开始练习，或回到上一次的进度。</p>
+      <p class="muted mt-1.5 w-full">导入一段素材开始练习，或回到上一次的进度。</p>
     </header>
     <ImportZone :busy="importing" @browse="emit('browse')" />
     <RuntimeErrorNotice v-if="importError" :message="importError" class="mt-4" />
@@ -81,14 +81,15 @@ onMounted(refresh)
       <div v-if="loading" class="surface quiet flex min-h-32 items-center justify-center gap-2.5">
         <LoaderCircle :size="18" class="animate-spin" />正在读取历史练习
       </div>
-      <div v-else-if="!shown.length" class="surface flex min-h-40 flex-col items-center justify-center gap-2.5 px-5 py-6 text-center">
+      <div v-else-if="!shown.length" class="surface flex min-h-48 flex-col items-center justify-center gap-2.5 px-5 py-7 text-center">
         <Archive :size="23" class="quiet" :stroke-width="1.55" />
         <p class="font-medium">{{ sessions.length ? '没有符合条件的练习' : '暂无练习记录' }}</p>
         <p v-if="!sessions.length" class="quiet text-xs">完成录音后，即可在这里继续练习或回听。</p>
+        <button v-if="!sessions.length" type="button" class="btn-primary mt-1" :disabled="importing" @click="emit('browse')"><FolderOpen :size="16" aria-hidden="true" />{{ importing ? '正在导入…' : '导入首个素材' }}</button>
       </div>
       <ul v-else class="grid gap-2.5">
         <li v-for="session in shown" :key="session.id" class="surface flex flex-wrap items-center gap-x-4 gap-y-3 px-4 py-4 sm:flex-nowrap">
-          <span class="accent flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-indigo-500/10">
+          <span class="accent flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-[rgb(var(--accent)/.1)]">
             <Film v-if="session.mediaType === 'video'" :size="21" />
             <AudioLines v-else :size="21" />
           </span>
@@ -110,17 +111,17 @@ onMounted(refresh)
             <button type="button" class="btn-ghost" :disabled="!session.segmentCount" @click="emit('review', session)">
               进入复盘<ChevronRight :size="14" />
             </button>
-            <button type="button" class="icon-btn hover:text-rose-500" :aria-label="`删除 ${session.title}`" title="删除练习" @click="askDelete(session)"><Trash2 :size="17" /></button>
+            <button type="button" class="icon-btn hover-danger" :aria-label="`删除 ${session.title}`" title="删除练习" @click="askDelete(session)"><Trash2 :size="17" /></button>
           </div>
         </li>
       </ul>
     </section>
-    <dialog ref="dialog" class="surface m-auto w-[min(420px,calc(100vw-32px))] p-6 text-[rgb(var(--text))] backdrop:bg-black/60" @cancel.prevent="!pending && dialog?.close()">
-      <h2 class="text-lg font-semibold">删除练习？</h2>
-      <p class="muted mt-3 break-words leading-relaxed">「{{ deleting?.title }}」的录音、文稿和诊断报告会永久删除，原始素材会保留。</p>
+    <dialog ref="dialog" aria-labelledby="session-delete-title" aria-describedby="session-delete-description" class="dialog-panel w-[min(420px,calc(100vw-32px))] p-6" @cancel.prevent="!pending && dialog?.close()">
+      <h2 id="session-delete-title" class="type-section">删除练习？</h2>
+      <p id="session-delete-description" class="muted mt-3 break-words leading-relaxed">「{{ deleting?.title }}」的录音、文稿和诊断报告会永久删除，原始素材会保留。</p>
       <div class="mt-6 flex justify-end gap-2">
         <button type="button" class="btn" autofocus :disabled="pending" @click="dialog?.close()">取消</button>
-        <button type="button" class="btn-danger" :disabled="pending" @click="remove">{{ pending ? '删除中…' : '删除练习' }}</button>
+        <button type="button" class="btn-destructive" :disabled="pending" @click="remove">{{ pending ? '删除中…' : '删除练习' }}</button>
       </div>
     </dialog>
   </div>

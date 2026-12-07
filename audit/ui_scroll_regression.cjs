@@ -11,7 +11,7 @@ async (page) => {
     const size = n => Array.from({ length: n }, (_, i) => i + 1)
     const item = (id, name, folderId = '') => ({ id, name, folderId, mediaType: 'audio', durationMs: 12000, sizeBytes: 256,
       isDeleted: false, deletedAt: null, createdAt })
-    const folder = { id: 'group', name: '台架分组', isDeleted: false, deletedAt: null, materialCount: 420, sizeBytes: 0, createdAt }
+    const folder = { id: 'group', name: '台架分组', parentId: '', isDeleted: false, deletedAt: null, materialCount: 420, sizeBytes: 0, createdAt }
     const movable = item('move', '往返测试')
     const material = [movable, ...size(420).map(i => item(`root-${i}`, `根素材 ${i}`)),
       ...size(420).map(i => item(`child-${i}`, `组内素材 ${i}`, folder.id))]
@@ -49,6 +49,8 @@ async (page) => {
     const state = window.auditVirtualState = { moves: [], restored: [], recordings: [], peakCalls: 0 }
     window.go = { service: {
       MaterialService: {
+        MaterialSortOrder: async () => 'asc',
+        ListFolderTree: async () => [folder],
         ListMaterialsAndFolders: async folderId => ({ folder: folderId ? folder : null, folders: folderId ? [] : [folder],
           materials: material.filter(card => card.folderId === folderId), trashCount: trash.length }),
         MoveMaterialToFolder: async (id, destination) => {
@@ -86,11 +88,15 @@ async (page) => {
   const assert = (ok, message) => { if (!ok) throw new Error(message) }
   const state = () => page.evaluate(() => window.auditVirtualState)
   const settle = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  const waitFor = async (description, predicate) => {
+    try { await page.waitForFunction(predicate) }
+    catch (error) { throw new Error(`${description}: ${error.message}`) }
+  }
 
   await page.goto(`${origin}/?scroll-audit`)
   await button('素材库').click()
   await card('往返测试').dragTo(button('打开文件夹 台架分组'))
-  await page.waitForFunction(() => window.auditVirtualState.moves.some(([id, folder]) => id === 'move' && folder === 'group'))
+  await waitFor('Move into folder', () => window.auditVirtualState.moves.some(([id, folder]) => id === 'move' && folder === 'group'))
   await button('打开文件夹 台架分组').click()
   await card('组内素材 1').waitFor()
   await scroll(true)
@@ -99,14 +105,27 @@ async (page) => {
   const farCard = card('组内素材 420')
   await farCard.waitFor()
   assert(await page.locator('main ul li').count() < 50, 'The material grid mounted too many cards')
-  await farCard.dragTo(button('全部素材'))
-  await page.waitForFunction(() => window.auditVirtualState.moves.some(([id, folder]) => id === 'child-420' && folder === ''))
+  // The sticky breadcrumb is already visible. Locator.dragTo scrolls its
+  // target after mouse-down, which moves the source under the pointer before
+  // Chromium's native dragstart. Use the real pointer path without that
+  // automation-only scroll; the exact source identity is still asserted below.
+  await farCard.scrollIntoViewIfNeeded()
+  await settle()
+  const sourceBox = await farCard.boundingBox()
+  const rootBox = await button('全部素材').boundingBox()
+  const viewport = page.viewportSize()
+  assert(sourceBox && rootBox && rootBox.y >= 0 && rootBox.y + rootBox.height <= viewport.height, 'The persistent root drop target must stay visible')
+  await page.mouse.move(sourceBox.x + sourceBox.width / 2, sourceBox.y + sourceBox.height / 2)
+  await page.mouse.down()
+  await page.mouse.move(rootBox.x + rootBox.width / 2, rootBox.y + rootBox.height / 2, { steps: 8 })
+  await page.mouse.up()
+  await waitFor('Move distant virtual card back to root', () => window.auditVirtualState.moves.some(([id, folder]) => id === 'child-420' && folder === ''))
   await button('全部素材').click()
-  await button('回收站 470').click()
+  await button('打开回收站，470 项').click()
   await page.getByRole('rowheader', { name: '回收素材 1', exact: true }).waitFor()
   await scroll(true)
   await button('恢复 回收素材 470').click()
-  await page.waitForFunction(() => window.auditVirtualState.restored.includes('trash-470'))
+  await waitFor('Restore distant trash row', () => window.auditVirtualState.restored.includes('trash-470'))
   assert(await page.locator('tbody tr[data-virtual-row]').count() < 50, 'The trash table mounted too many rows')
 
   await button('工作台').click()
@@ -118,18 +137,26 @@ async (page) => {
   const reportRow = page.locator('article[data-virtual-row="segment-237"]')
   await reportRow.locator('summary').click()
   await reportRow.getByRole('heading', { name: '参考译文' }).waitFor()
-  await page.waitForFunction(() => {
+  // A long expanded report can move its successor outside the overscan range.
+  // Scroll to the boundary so both measured rows are mounted before comparing.
+  await reportRow.evaluate(element => {
+    const main = document.querySelector('main')
+    main.scrollTop += Math.max(0, element.getBoundingClientRect().bottom - main.getBoundingClientRect().bottom + 120)
+  })
+  await waitFor('Expanded Review rows must not overlap', () => {
     const a = document.querySelector('article[data-virtual-row="segment-237"]')?.getBoundingClientRect()
     const b = document.querySelector('article[data-virtual-row="segment-238"]')?.getBoundingClientRect()
     return a && b && b.top >= a.bottom
   })
+  await scroll(true)
+  await lastSource.waitFor()
   await lastSource.click()
   await button('暂停回听').waitFor()
   await button('回听片段 240 译文').click()
-  await page.waitForFunction(() => window.auditVirtualState.recordings.includes('segment-240'))
+  await waitFor('Play distant target recording', () => window.auditVirtualState.recordings.includes('segment-240'))
+  await button('暂停回听').click()
   await scroll(false)
   await button('回听片段 1 原文').waitFor()
-  await button('暂停回听').click()
   await settle()
   assert(await reportRow.count() === 0, 'The old review article did not leave the DOM')
   await scroll(true)
@@ -144,7 +171,7 @@ async (page) => {
   await button('工作台').click()
   const practice = () => page.getByRole('region', { name: '历史练习' }).getByRole('button', { name: '开始练习', exact: true }).click()
   async function markers() {
-    await page.waitForFunction(() => document.querySelector('.waveform > div')?.shadowRoot?.querySelector('[part="marker 1000"]'))
+    await waitFor('Render the cached waveform markers', () => document.querySelector('.waveform > div')?.shadowRoot?.querySelector('[part="marker 1000"]'))
   }
   await practice()
   await markers()

@@ -2,9 +2,9 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import fc from 'fast-check'
 import { mergeSegment } from '../src/api.ts'
-import { boundedRecordingEnd, nextCueAfter, normalizeCuePoints } from '../src/cues.ts'
+import { boundedPracticeSeek, boundedRecordingEnd, nextCueAfter, normalizeCuePoints } from '../src/cues.ts'
 import { allowsMaterialDrop, materialDragType, trashDaysRemaining, trashRetentionDays } from '../src/material_rules.ts'
-import { reviewTrackBounds, reviewTrackKinds, reviewTrackText, reviewTrackTranscript } from '../src/review_tracks.ts'
+import { reviewTrackBounds, reviewTrackKinds, reviewTrackMediaTime, reviewTrackPosition, reviewTrackText, reviewTrackTranscript } from '../src/review_tracks.ts'
 
 function property(name, seed, input, check) {
   test(name, () => fc.assert(fc.property(input, check), {
@@ -88,6 +88,26 @@ property('a preset practice with delayed events visits every cue and covers the 
   assert.equal(boundedRecordingEnd(start, duration + lateBy, duration), undefined)
 })
 
+property('practice seeking stays in the unfinished source and recalculates the next cue after a rewind', 20261212,
+  fc.integer({ min: 3, max: 180_000 }).chain(duration => fc.record({
+    duration: fc.constant(duration),
+    latestEnd: fc.integer({ min: 0, max: duration - 2 }),
+    requested: fc.integer({ min: -1000, max: duration + 1000 }),
+    mediaLength: fc.integer({ min: 1, max: duration + 1000 }),
+    cueOffset: fc.integer({ min: 0, max: duration }),
+  })), ({ duration, latestEnd, requested, mediaLength, cueOffset }) => {
+    const result = boundedPracticeSeek(requested, latestEnd, duration, mediaLength)
+    const maximum = Math.min(duration - 1, mediaLength - 1)
+    if (maximum < latestEnd) assert.equal(result, undefined)
+    else assert.ok(Number.isInteger(result) && result >= latestEnd && result <= maximum)
+
+    const cue = latestEnd + 1 + cueOffset % (duration - latestEnd - 1)
+    const rewind = boundedPracticeSeek(cue - 1, latestEnd, duration, duration)
+    assert.equal(rewind, cue - 1)
+    const next = nextCueAfter([cue], rewind)
+    assert.equal(next, cue)
+    assert.equal(boundedRecordingEnd(rewind, duration, duration, next), cue)
+  })
 property('an internal drop permits only moving the same item to root or an active folder', 20261208, fc.record({
   ids: fc.uniqueArray(fc.uuid(), { minLength: 4, maxLength: 4 }),
   fromRoot: fc.boolean(),
@@ -166,4 +186,16 @@ property('review rows stay in sequence with source before target after repeated 
     assert.deepEqual(reviewTrackKinds.map(kind => reviewTrackBounds(row, kind)),
       [[i * 4000, i * 4000 + expected.width], [0, expected.targetDurationMs]])
   }
+})
+
+property('review scrubbing clamps to a track and maps relative time only inside the original source interval', 20261213, fc.record({
+  start: fc.integer({ min: 0, max: 360_000 }),
+  length: fc.integer({ min: 1, max: 180_000 }),
+  requested: fc.integer({ min: -180_000, max: 360_000 }),
+}), ({ start, length, requested }) => {
+  const position = reviewTrackPosition(requested, 0, length)
+  assert.ok(position >= 0 && position <= length)
+  assert.equal(reviewTrackMediaTime(position, start, start + length), (start + position) / 1000)
+  assert.ok(reviewTrackMediaTime(requested, start, start + length) >= start / 1000)
+  assert.ok(reviewTrackMediaTime(requested, start, start + length) <= (start + length) / 1000)
 })

@@ -69,7 +69,7 @@ async function closeMigration() {
   migration.value = undefined
   await nextTick()
   const returnTo = reset && !resetButton.value?.disabled ? resetButton.value : changeButton.value
-  returnTo?.focus()
+  if (returnTo?.isConnected && !returnTo.disabled) returnTo.focus()
 }
 
 async function applyMigration() {
@@ -94,47 +94,47 @@ onMounted(() => { void loadStorage() })
 </script>
 
 <template>
-  <section aria-labelledby="storage-title" class="surface min-w-0 p-5 sm:p-6">
-    <h2 id="storage-title" class="text-lg font-semibold">存储与路径管理</h2>
-    <p v-if="error" class="notice-error mt-4" role="alert">
+  <section aria-labelledby="storage-title" class="grid min-w-0 gap-4">
+    <header class="surface p-5 sm:p-6">
+      <h2 id="storage-title" class="type-section">存储与路径</h2>
+      <p class="muted mt-1.5 leading-relaxed">查看软件数据和素材库位置，或迁移素材库到其他磁盘。</p>
+    </header>
+    <p v-if="error" class="notice-error" role="alert">
       <TriangleAlert :size="17" class="mt-0.5 shrink-0" aria-hidden="true" /><span class="min-w-0 [overflow-wrap:anywhere]">{{ error }}</span>
     </p>
-    <p v-if="busy || notice" class="notice-info mt-4" role="status">
+    <p v-if="busy || notice" class="notice-info" role="status">
       <LoaderCircle v-if="busy" :size="17" class="mt-0.5 shrink-0 animate-spin" aria-hidden="true" />
       <CheckCircle2 v-else :size="17" class="mt-0.5 shrink-0" aria-hidden="true" />{{ busy || notice }}
     </p>
-    <p v-if="info?.cleanupWarning" class="notice mt-4 border-amber-500/25 bg-amber-500/10 text-[rgb(var(--warning))]" role="status">
+    <p v-if="info?.cleanupWarning" class="notice border-[rgb(var(--warning)/.25)] bg-[rgb(var(--warning)/.08)] text-[rgb(var(--warning))]" role="status">
       <TriangleAlert :size="17" class="mt-0.5 shrink-0" aria-hidden="true" /><span class="min-w-0 [overflow-wrap:anywhere]">{{ info.cleanupWarning }}</span>
     </p>
 
-    <div v-if="info" class="mt-5 grid gap-5">
-      <section aria-labelledby="data-directory-title" class="min-w-0 space-y-3">
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <h3 id="data-directory-title" class="font-semibold">软件数据目录</h3>
-          <button type="button" class="btn" :disabled="!!busy" @click="openFolder('data')"><FolderOpen :size="16" aria-hidden="true" />打开目录</button>
+    <div v-if="info" class="grid gap-4">
+      <section aria-labelledby="data-directory-title" class="surface min-w-0 p-4 sm:p-5">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div class="min-w-0"><h3 id="data-directory-title" class="font-semibold">软件数据目录</h3><p class="muted mt-1 text-sm">包含数据库、练习记录与语音模型。</p></div>
+          <button type="button" class="btn" :disabled="!!busy" title="在文件管理器中打开软件数据目录" @click="openFolder('data')"><FolderOpen :size="16" aria-hidden="true" />打开目录</button>
         </div>
-        <p class="path-display"><code>{{ info.dataDir }}</code></p>
-        <p class="muted">包含数据库、练习记录与语音模型。</p>
+        <p class="path-display mt-3"><code>{{ info.dataDir }}</code></p>
       </section>
 
-      <section aria-labelledby="library-directory-title" class="divider min-w-0 space-y-3 border-t pt-5">
-        <div class="flex flex-wrap items-center gap-2">
-          <h3 id="library-directory-title" class="font-semibold">素材库保存位置</h3>
-          <span class="pill" :class="info.isDefaultLibrary ? '' : 'pill-indigo'">{{ info.isDefaultLibrary ? '默认位置' : '自定义位置' }}</span>
+      <section aria-labelledby="library-directory-title" class="surface min-w-0 p-4 sm:p-5">
+        <div class="flex flex-wrap items-start justify-between gap-3">
+          <div class="min-w-0"><div class="flex flex-wrap items-center gap-2"><h3 id="library-directory-title" class="font-semibold">素材库保存位置</h3><span class="pill" :class="info.isDefaultLibrary ? '' : 'pill-indigo'">{{ info.isDefaultLibrary ? '默认位置' : '自定义位置' }}</span></div><p class="muted mt-1 text-sm">已占用 <span class="number">{{ formatBytes(info.libraryBytes, true) }}</span></p></div>
         </div>
-        <p class="path-display"><code>{{ info.libraryDir }}</code></p>
-        <p class="muted">已占用 <span class="number">{{ formatBytes(info.libraryBytes, true) }}</span></p>
-        <div class="flex flex-wrap gap-2">
-          <button ref="changeButton" type="button" class="btn" :disabled="!!busy" @click="chooseLocation">更改位置</button>
-          <button type="button" class="btn" :disabled="!!busy" @click="openFolder('library')"><FolderOpen :size="16" aria-hidden="true" />打开文件夹</button>
+        <p class="path-display mt-3"><code>{{ info.libraryDir }}</code></p>
+        <div class="mt-4 flex flex-wrap gap-2">
+          <button ref="changeButton" type="button" class="btn-primary" :disabled="!!busy" @click="chooseLocation">更改位置</button>
+          <button type="button" class="btn" :disabled="!!busy" title="在文件管理器中打开素材库文件夹" @click="openFolder('library')"><FolderOpen :size="16" aria-hidden="true" />打开文件夹</button>
           <button ref="resetButton" type="button" class="btn" :disabled="!!busy || info.isDefaultLibrary" @click="resetLocation"><RotateCcw :size="16" aria-hidden="true" />恢复默认</button>
         </div>
       </section>
     </div>
-    <button v-else-if="error" type="button" class="btn mt-4" @click="loadStorage">重新读取</button>
+    <button v-else-if="error" type="button" class="btn w-fit" @click="loadStorage">重新读取存储信息</button>
 
     <dialog ref="dialog" aria-labelledby="storage-migration-title" aria-describedby="storage-migration-description"
-      class="surface m-auto max-h-[calc(100dvh-32px)] w-[min(460px,calc(100vw-32px))] overflow-y-auto p-6 text-[rgb(var(--text))] backdrop:bg-black/60" @cancel.prevent="closeMigration">
+      class="dialog-panel m-auto max-h-[calc(100dvh-32px)] w-[min(460px,calc(100vw-32px))] overflow-y-auto rounded-2xl border p-6" @cancel.prevent="closeMigration">
       <template v-if="migration">
         <h3 id="storage-migration-title" ref="dialogTitle" class="flex items-center gap-2.5 text-lg font-semibold" tabindex="-1">
           <LoaderCircle v-if="migrating" :size="20" class="accent shrink-0 animate-spin" aria-hidden="true" />

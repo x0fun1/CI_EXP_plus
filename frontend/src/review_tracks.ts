@@ -19,3 +19,13 @@ export function reviewTrackTranscript(segment: Pick<Segment, 'sourceText' | 'tar
 export function reviewTrackBounds(segment: Pick<Segment, 'sourceStartMs' | 'sourceEndMs' | 'targetDurationMs'>, kind: ReviewTrackKind): [number, number] {
   return kind === 'source' ? [segment.sourceStartMs, segment.sourceEndMs] : [0, segment.targetDurationMs]
 }
+
+export function reviewTrackPosition(positionMs: number, startMs: number, endMs: number): number {
+  const length = Math.max(0, endMs - startMs)
+  if (!Number.isFinite(positionMs) || !Number.isFinite(length)) return 0
+  return Math.min(length, Math.max(0, Math.round(positionMs)))
+}
+
+export function reviewTrackMediaTime(positionMs: number, startMs: number, endMs: number): number {
+  return (startMs + reviewTrackPosition(positionMs, startMs, endMs)) / 1000
+}

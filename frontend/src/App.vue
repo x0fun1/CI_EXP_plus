@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { AudioWaveform, ChartNoAxesCombined, ChevronRight, House, LibraryBig, LoaderCircle, Mic, Moon, Settings2, Sun, TriangleAlert } from 'lucide-vue-next'
 import { cancelReviewBeforePractice, errorText, services, sessionLabel, type Session } from './api'
 import Dashboard from './pages/Dashboard.vue'
@@ -10,13 +10,22 @@ import Settings from './pages/Settings.vue'
 import ImportZone from './components/ImportZone.vue'
 
 type Page = 'dashboard' | 'materials' | 'studio' | 'review' | 'settings'
+type Appearance = 'system' | 'light' | 'dark'
+type SettingsTab = 'storage' | 'asr' | 'runtime' | 'profiles' | 'prompts' | 'appearance'
 const navigation = [
   { page: 'dashboard', label: '工作台', icon: House },
   { page: 'materials', label: '素材库', icon: LibraryBig },
   { page: 'studio', label: '练习室', icon: Mic },
   { page: 'review', label: '复盘', icon: ChartNoAxesCombined },
-  { page: 'settings', label: '设置', icon: Settings2 },
 ] as const
+const appearancePreference = localStorage.getItem('theme')
+const initialAppearance: Appearance = appearancePreference === 'dark' || appearancePreference === 'light' ? appearancePreference : 'system'
+const systemDark = window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? false
+const appearance = ref<Appearance>(initialAppearance)
+const dark = ref(initialAppearance === 'system' ? systemDark : initialAppearance === 'dark')
+const transparencyPreference = localStorage.getItem('reduce-transparency')
+const transparencyQuerySupported = window.matchMedia?.('(prefers-reduced-transparency: no-preference)').matches || window.matchMedia?.('(prefers-reduced-transparency: reduce)').matches
+const reduceTransparency = ref(transparencyPreference === 'true' || (transparencyPreference !== 'false' && !transparencyQuerySupported))
 const page = ref<Page>('dashboard')
 const session = ref<Session>()
 const materialLibrary = ref<{ importFiles(paths: string[]): Promise<void> } | null>(null)
@@ -25,9 +34,13 @@ const openingStudio = ref(false)
 const navigationError = ref('')
 const importing = ref(false)
 const importError = ref('')
-const dark = ref(localStorage.getItem('theme') !== 'light')
-const settingsTab = ref<'runtime' | 'asr' | 'profiles' | 'prompts' | 'storage'>('asr')
+const previousSettingsTab = localStorage.getItem('settings-tab')
+const settingsTabs: SettingsTab[] = ['storage', 'asr', 'runtime', 'profiles', 'prompts', 'appearance']
+const settingsTab = ref<SettingsTab>(settingsTabs.includes(previousSettingsTab as SettingsTab) ? previousSettingsTab as SettingsTab : 'asr')
+let removeSystemAppearanceListener: (() => void) | undefined
 document.documentElement.classList.toggle('dark', dark.value)
+document.documentElement.dataset.transparency = reduceTransparency.value ? 'reduce' : 'normal'
+const currentPageLabel = computed(() => page.value === 'settings' ? '设置' : navigation.find(item => item.page === page.value)?.label ?? '')
 
 function navigate(target: Page) {
   if (studioLocked.value || importing.value || openingStudio.value || page.value === target) return
@@ -62,19 +75,40 @@ function startMaterialPractice(current: Session) {
 }
 
 function openSettings(tab: typeof settingsTab.value) {
-  settingsTab.value = tab
+  rememberSettingsTab(tab)
   navigate('settings')
+}
+
+function rememberSettingsTab(tab: SettingsTab) {
+  settingsTab.value = tab
+  localStorage.setItem('settings-tab', tab)
 }
 
 function openRuntimeSettings() {
   openSettings('runtime')
 }
 
-function theme() {
+function applyAppearance() {
+  dark.value = appearance.value === 'system' ? (window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? false) : appearance.value === 'dark'
   document.documentElement.classList.toggle('dark', dark.value)
-  localStorage.setItem('theme', dark.value ? 'dark' : 'light')
   if (dark.value) window.runtime?.WindowSetDarkTheme()
   else window.runtime?.WindowSetLightTheme()
+}
+
+function setAppearance(value: Appearance) {
+  appearance.value = value
+  localStorage.setItem('theme', value)
+  applyAppearance()
+}
+
+function toggleAppearance() {
+  setAppearance(dark.value ? 'light' : 'dark')
+}
+
+function setReduceTransparency(value: boolean) {
+  reduceTransparency.value = value
+  localStorage.setItem('reduce-transparency', String(value))
+  document.documentElement.dataset.transparency = value ? 'reduce' : 'normal'
 }
 
 async function importMedia(path?: string) {
@@ -89,7 +123,16 @@ async function importMedia(path?: string) {
 }
 
 onMounted(() => {
-  theme()
+  applyAppearance()
+  const handleSystemAppearance = () => { if (appearance.value === 'system') applyAppearance() }
+  const media = window.matchMedia?.('(prefers-color-scheme: dark)')
+  if (media?.addEventListener) {
+    media.addEventListener('change', handleSystemAppearance)
+    removeSystemAppearanceListener = () => media.removeEventListener('change', handleSystemAppearance)
+  } else if (media?.addListener) {
+    media.addListener(handleSystemAppearance)
+    removeSystemAppearanceListener = () => media.removeListener(handleSystemAppearance)
+  }
   window.addEventListener('ci-trainer:open-runtime-settings', openRuntimeSettings)
   window.runtime?.OnFileDrop((_x, _y, paths) => {
     if (page.value === 'materials') {
@@ -103,39 +146,45 @@ onMounted(() => {
 onBeforeUnmount(() => {
   window.runtime?.OnFileDropOff()
   window.removeEventListener('ci-trainer:open-runtime-settings', openRuntimeSettings)
+  removeSystemAppearanceListener?.()
 })
 </script>
 
 <template>
-  <div class="grid h-dvh grid-cols-[64px_minmax(0,1fr)] overflow-hidden">
-    <aside class="divider flex flex-col items-center border-r bg-[rgb(var(--surface))]">
-      <div class="flex h-[65px] w-full shrink-0 items-center justify-center" title="交传练习室">
-        <div class="flex h-9 w-9 items-center justify-center rounded-[11px] bg-indigo-600 text-white shadow-sm"><AudioWaveform :size="22" :stroke-width="1.9" /></div>
+  <div class="app-frame grid h-dvh overflow-hidden">
+    <aside class="app-sidebar functional-sidebar divider flex min-h-0 flex-col border-r">
+      <div class="app-brand flex h-[var(--toolbar-height)] w-full shrink-0 items-center justify-center" title="交传练习室">
+        <div class="flex h-9 w-9 items-center justify-center rounded-[11px] bg-[rgb(var(--accent-solid))] text-white shadow-sm"><AudioWaveform :size="22" :stroke-width="1.9" /></div>
       </div>
-      <nav aria-label="主导航" class="mt-3 grid gap-2">
+      <nav aria-label="主导航" class="app-primary-navigation grid gap-1.5">
         <button v-for="item in navigation" :key="item.page" type="button" class="nav-item" :aria-current="page === item.page ? 'page' : undefined"
-          :disabled="(studioLocked || importing || openingStudio) && page !== item.page" :title="item.label" @click="navigate(item.page)">
-          <component :is="item.icon" :size="19" :stroke-width="1.8" /><span>{{ item.label }}</span>
+          :disabled="(studioLocked || importing || openingStudio) && page !== item.page" :aria-label="item.label" :title="item.label" @click="navigate(item.page)">
+          <component :is="item.icon" :size="19" :stroke-width="1.8" aria-hidden="true" /><span class="nav-label">{{ item.label }}</span>
         </button>
       </nav>
+      <div class="app-sidebar-bottom mt-auto grid gap-1.5">
+        <button type="button" class="nav-item" :aria-current="page === 'settings' ? 'page' : undefined" :disabled="(studioLocked || importing || openingStudio) && page !== 'settings'" aria-label="设置" title="设置" @click="navigate('settings')">
+          <Settings2 :size="19" :stroke-width="1.8" aria-hidden="true" /><span class="nav-label">设置</span>
+        </button>
+        <button type="button" class="nav-item appearance-shortcut" :aria-label="dark ? '切换至浅色外观' : '切换至深色外观'" :title="appearance === 'system' ? `跟随系统 · ${dark ? '深色' : '浅色'}，点击切换` : dark ? '浅色外观' : '深色外观'" @click="toggleAppearance">
+          <Sun v-if="dark" :size="18" aria-hidden="true" /><Moon v-else :size="18" aria-hidden="true" /><span class="nav-label">{{ dark ? '浅色模式' : '深色模式' }}</span>
+        </button>
+      </div>
     </aside>
 
-    <div class="grid min-h-0 grid-rows-[65px_minmax(0,1fr)]">
-      <header class="divider flex min-w-0 items-center justify-between gap-4 border-b bg-[rgb(var(--surface))] px-7 lg:px-10">
+    <div class="app-content grid min-h-0 min-w-0 grid-rows-[var(--toolbar-height)_minmax(0,1fr)]">
+      <header class="functional-toolbar divider flex min-w-0 items-center justify-between gap-4 border-b px-[var(--page-gutter)]">
         <div class="flex min-w-0 items-center gap-2.5 text-sm">
-          <span class="muted shrink-0">{{ navigation.find(item => item.page === page)?.label }}</span>
+          <span class="muted shrink-0">{{ currentPageLabel }}</span>
           <template v-if="session && (page === 'studio' || page === 'review')">
             <ChevronRight :size="14" class="quiet shrink-0" />
             <span class="truncate font-semibold" :title="session.title">{{ session.title }}</span>
             <span class="pill hidden sm:inline-flex" :class="session.status === 'completed' ? 'pill-green' : 'pill-indigo'">{{ sessionLabel[session.status] }}</span>
           </template>
         </div>
-        <div class="flex shrink-0 items-center gap-2">
+        <div class="toolbar-actions shrink-0">
           <button v-if="page === 'studio' && session" type="button" class="btn-ghost" :disabled="studioLocked" @click="navigate('review')">
-            <ChartNoAxesCombined :size="16" />进入复盘
-          </button>
-          <button type="button" class="icon-btn" :aria-label="dark ? '切换至浅色模式' : '切换至深色模式'" :title="dark ? '浅色模式' : '深色模式'" @click="dark = !dark; theme()">
-            <Sun v-if="dark" :size="19" /><Moon v-else :size="19" />
+            <ChartNoAxesCombined :size="16" aria-hidden="true" />进入复盘
           </button>
         </div>
       </header>
@@ -150,7 +199,7 @@ onBeforeUnmount(() => {
           @locked="studioLocked = $event" @session="session = $event" @review="navigate('review')" @browse="importMedia()" />
         <Review v-else-if="page === 'review' && session" :key="session.id" :session="session" :suspended="openingStudio"
           @profiles="openSettings('profiles')" @asr-settings="openSettings('asr')" @studio="navigate('studio')" @practice="page === 'review' && openStudio($event)" />
-        <Settings v-else-if="page === 'settings'" :initial-tab="settingsTab" />
+        <Settings v-else-if="page === 'settings'" :initial-tab="settingsTab" :appearance="appearance" :reduce-transparency="reduceTransparency" @appearance-change="setAppearance" @transparency-change="setReduceTransparency" @tab-change="rememberSettingsTab" />
         <div v-else class="page-wrap">
           <h1 class="page-title mb-6">{{ page === 'studio' ? '交传练习室' : '双轨复盘' }}</h1>
           <ImportZone v-if="page === 'studio'" :busy="importing" @browse="importMedia()" />
@@ -166,7 +215,20 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.nav-item { display: flex; height: 52px; width: 48px; flex-direction: column; align-items: center; justify-content: center; gap: 5px; border-radius: 10px; color: rgb(var(--quiet)); font-size: 10px; font-weight: 600; }
-.nav-item:not(:disabled):hover { color: rgb(var(--text)); background: rgb(var(--raised)); }
-.nav-item[aria-current='page'] { color: rgb(var(--accent-text)); background: rgb(var(--accent) / .15); }
+.nav-item { display: flex; min-height: 42px; width: 100%; align-items: center; justify-content: flex-start; gap: 11px; border-radius: 12px; padding: 11px 13px; color: rgb(var(--text-secondary)); font-size: var(--type-meta); font-weight: 500; text-align: left; }
+.nav-item:not(:disabled):not([aria-current='page']):hover { color: rgb(var(--text)); background: rgb(var(--raised)); }
+.nav-item[aria-current='page'] { color: rgb(var(--accent-text)); background: rgb(var(--accent) / .12); }
+.app-frame { grid-template-columns: var(--sidebar-width) minmax(0, 1fr); }
+.app-sidebar { padding: 0 10px 12px; }
+.app-primary-navigation { min-height: 0; overflow-y: auto; padding-top: 10px; }
+.app-sidebar-bottom { width: 100%; border-top: 1px solid rgb(var(--separator) / .8); padding-top: 10px; }
+.nav-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.appearance-shortcut { color: rgb(var(--text-secondary)); }
+@media (max-width: 1099px) {
+  .app-sidebar { align-items: center; padding-inline: 9px; }
+  .app-brand { justify-content: center; }
+  .app-primary-navigation, .app-sidebar-bottom { width: 100%; }
+  .nav-item { height: 46px; min-height: 46px; justify-content: center; padding: 0; }
+  .nav-label { position: absolute; width: 1px; height: 1px; clip: rect(0, 0, 0, 0); overflow: hidden; white-space: nowrap; }
+}
 </style>

@@ -24,8 +24,8 @@ defineEmits<{ browse: [] }>()
 
 <style scoped>
 .import-zone {
-  border-color: rgb(var(--accent) / .55);
-  background: radial-gradient(ellipse at center top, rgb(var(--accent) / .09), transparent 74%), rgb(var(--surface));
+  border-color: rgb(var(--separator));
+  background: rgb(var(--bg-surface));
 }
-.import-icon { background: rgb(var(--accent) / .13); border: 1px solid rgb(var(--accent) / .18); }
+.import-icon { background: rgb(var(--accent) / .08); border: 1px solid rgb(var(--accent) / .16); }
 </style>

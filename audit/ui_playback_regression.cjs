@@ -1,0 +1,304 @@
+// Playwright CLI `run-code --filename audit/ui_playback_regression.cjs`.
+// Serve the production Vite preview on 127.0.0.1:5192. Wails calls use a
+// synthetic workspace; playback, pointer input, AudioWorklet and capture use
+// the real browser. The fixture never opens a physical microphone or files.
+async (page) => {
+  const origin = 'http://127.0.0.1:5192'
+  page.setDefaultTimeout(8000)
+  await page.setViewportSize({ width: 1280, height: 900 })
+  await page.context().addInitScript(origin => {
+    if (location.origin !== origin) return
+    const mode = new URL(location.href).searchParams.get('ui-playback')
+    if (!mode) return
+    localStorage.setItem('beep', 'off')
+    const createdAt = '2026-01-01T00:00:00Z'
+    const durationMs = 16000
+    const old = {
+      id: 'playback-session', title: '播放交互合成素材', status: mode === 'review' ? 'completed' : 'draft',
+      segmentCount: mode === 'review' ? 2 : mode === 'continuation' ? 1 : 0,
+      durationMs, mediaType: 'audio', mediaPath: 'synthetic.wav', materialId: 'synthetic', createdAt, updatedAt: createdAt,
+    }
+    const state = window.uiPlaybackState = {
+      microphoneRequests: 0, sourceRequests: 0, saved: [], savedCues: [], inputSamples: [],
+    }
+    const part = (id, index, start, end, targetDurationMs = 2100) => ({
+      id, sessionId: old.id, seqIndex: index, sourceStartMs: start, sourceEndMs: end,
+      sourceText: `合成原文 ${index}`, targetText: `合成译文 ${index}`,
+      targetAudioPath: 'synthetic.wav', targetDurationMs, asrStatus: 'done', aiFeedbackJson: '', createdAt,
+    })
+    const reviewParts = [part('segment-a', 1, 0, 5000), part('segment-b', 2, 5000, 11000, 2600)]
+    function silentWav(lengthMs) {
+      const rate = 8000
+      const bytes = new ArrayBuffer(44 + Math.round(lengthMs * rate / 500))
+      const header = new DataView(bytes)
+      for (const [index, tag] of [[0, 'RIFF'], [8, 'WAVE'], [12, 'fmt '], [36, 'data']]) {
+        for (let i = 0; i < tag.length; i++) header.setUint8(index + i, tag.charCodeAt(i))
+      }
+      header.setUint32(4, bytes.byteLength - 8, true)
+      header.setUint32(16, 16, true)
+      header.setUint16(20, 1, true)
+      header.setUint16(22, 1, true)
+      header.setUint32(24, rate, true)
+      header.setUint32(28, rate * 2, true)
+      header.setUint16(32, 2, true)
+      header.setUint16(34, 16, true)
+      header.setUint32(40, bytes.byteLength - 44, true)
+      return URL.createObjectURL(new Blob([bytes], { type: 'audio/wav' }))
+    }
+    const source = silentWav(durationMs)
+    const target = new Map(reviewParts.map(segment => [segment.id, silentWav(segment.targetDurationMs)]))
+    Object.defineProperty(navigator.mediaDevices, 'getUserMedia', {
+      configurable: true,
+      value: async () => {
+        state.microphoneRequests++
+        const context = new AudioContext()
+        const destination = context.createMediaStreamDestination()
+        const signal = context.createConstantSource()
+        signal.offset.value = 0
+        signal.connect(destination)
+        signal.start()
+        await context.resume()
+        return destination.stream
+      },
+    })
+    window.go = { service: {
+      SessionService: {
+        ListSessions: async () => [old],
+        SourceURL: async () => { state.sourceRequests++; return source },
+        CompatibleSource: async () => source,
+        Waveform: async () => Array.from({ length: 4000 }, (_, index) => Math.sin(index / 7) * .8),
+      },
+      SegmentService: {
+        ListSegments: async () => mode === 'review' ? reviewParts : mode === 'continuation' ? [part('completed-a', 1, 0, 5000)] : [],
+        GetCuePoints: async () => mode === 'preset' || mode === 'cue-edit' ? [4000, 9000] : [],
+        SetCuePoints: async (_id, points) => { state.savedCues = [...points]; return points },
+        RecordingURL: async id => target.get(id),
+        SaveRecording: async (sessionID, start, end, wav) => {
+          state.saved.push({ sessionID, start, end, bytes: atob(wav).length, paused: document.querySelector('audio').paused })
+          return part('captured', 1, start, end)
+        },
+      },
+      ConfigService: { ListLLMProfiles: async () => [], ListPromptTemplates: async () => [] },
+      ASRModelManager: { ListASRModels: async () => [] },
+      ReviewService: {
+        CancelReviewProcessing: async () => {},
+        GetReviewProgress: async () => ({ sessionId: old.id, stage: 'completed', percent: 100, completedSegments: 2, totalSegments: 2 }),
+      },
+    } }
+    window.runtime = {
+      EventsOn: () => () => {}, OnFileDrop() {}, OnFileDropOff() {}, WindowSetDarkTheme() {}, WindowSetLightTheme() {},
+    }
+  }, origin)
+
+  const results = []
+  const button = name => page.getByRole('button', { name, exact: true })
+  const phase = label => page.getByRole('heading', { name: label, exact: true })
+  const state = () => page.evaluate(() => window.uiPlaybackState)
+  const assert = (ok, message) => { if (!ok) throw new Error(message) }
+  const refreshed = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  const audioState = index => page.locator('audio').nth(index).evaluate(element => ({
+    currentTime: element.currentTime, paused: element.paused, ended: element.ended,
+  }))
+  async function check(name, run) {
+    try { results.push({ name, pass: true, evidence: await run() }) }
+    catch (error) {
+      const debug = await page.evaluate(() => ({
+        phase: document.querySelector('[aria-label="练习控制"] h2')?.textContent,
+        audio: [...document.querySelectorAll('audio')].map(element => ({ currentTime: element.currentTime, paused: element.paused, readyState: element.readyState })),
+        position: document.querySelector('input[aria-label="原声进度"]')?.value,
+        cues: [...document.querySelectorAll('[aria-label^="定位打点"]')].map(element => element.textContent),
+        playback: window.uiPlaybackState,
+      }))
+      results.push({ name, pass: false, evidence: { message: error.message, debug } })
+    }
+  }
+  async function startReview() {
+    await page.goto(`${origin}/?ui-playback=review`)
+    await button('进入复盘').click()
+    await button('回听片段 1 原文').waitFor()
+  }
+  async function startStudio(mode) {
+    await page.goto(`${origin}/?ui-playback=${mode}`)
+    await page.getByRole('region', { name: '历史练习' }).getByRole('button', { name: '开始练习', exact: true }).click()
+    await phase('准备就绪').waitFor()
+    await page.locator('.waveform [part="wrapper"]').waitFor()
+  }
+  async function watchSlider(slider, kind) {
+    await slider.evaluate((element, kind) => {
+      element.addEventListener('input', () => {
+        const value = Number(element.value)
+        queueMicrotask(() => {
+          const media = document.querySelectorAll('audio')[kind === 'target' ? 1 : 0]
+          window.uiPlaybackState.inputSamples.push({
+            kind, requested: value, uiValue: Number(element.value), mediaTime: media.currentTime,
+            label: element.parentElement.innerText,
+          })
+        })
+      })
+    }, kind)
+  }
+  async function dragRange(slider, from, to) {
+    await slider.scrollIntoViewIfNeeded()
+    const box = await slider.boundingBox()
+    assert(box && box.width > 40, 'Range control has no usable hit area')
+    const x = fraction => box.x + 8 + (box.width - 16) * fraction
+    const y = box.y + box.height / 2
+    await page.mouse.move(x(from), y)
+    await page.mouse.down()
+    await page.mouse.move(x(to), y, { steps: 8 })
+    await page.mouse.up()
+    await refreshed()
+  }
+  async function dragWave(from, to) {
+    const wave = page.locator('.waveform [part="wrapper"]')
+    await wave.scrollIntoViewIfNeeded()
+    const box = await wave.boundingBox()
+    assert(box && box.width > 40, 'Waveform has no usable hit area')
+    const y = box.y + box.height * .7
+    await page.mouse.move(box.x + box.width * from, y)
+    await page.mouse.down()
+    await page.mouse.move(box.x + box.width * to, y, { steps: 10 })
+    await page.mouse.up()
+    await refreshed()
+    return box
+  }
+  function parsedClock(text) {
+    const match = text.match(/(?:\d{2}:)?\d{2}:\d{2}\.\d{2}/)
+    if (!match) return NaN
+    return match[0].split(':').reduce((seconds, value) => seconds * 60 + Number(value), 0)
+  }
+  function verifySamples(samples, offset, checkClock) {
+    assert(samples.length >= 2, `Expected native pointer input events; got ${samples.length}`)
+    for (const sample of samples) {
+      assert(Math.abs(sample.uiValue - sample.requested) <= 2, `Slider rebounded during input: ${JSON.stringify(sample)}`)
+      assert(Math.abs(sample.mediaTime - offset - sample.requested / 1000) < .12, `Media seek is outside the selected track: ${JSON.stringify(sample)}`)
+      if (checkClock) assert(Math.abs(parsedClock(sample.label) - sample.requested / 1000) < .05, `Displayed time did not update with input: ${JSON.stringify(sample)}`)
+    }
+  }
+
+  await check('Review renders one control bar in the selected source or target segment', async () => {
+    await startReview()
+    const observed = []
+    for (const [index, id, kind, label] of [
+      [1, 'segment-a', 'source', '原文'], [2, 'segment-b', 'source', '原文'],
+      [1, 'segment-a', 'target', '译文'], [2, 'segment-b', 'target', '译文'],
+    ]) {
+      await button(`回听片段 ${index} ${label}`).click()
+      await button('暂停回听').waitFor()
+      const bars = page.locator('[aria-label="当前片段回听控制"]')
+      assert(await bars.count() === 1, `Switching to ${index}/${kind} left multiple global or inline bars`)
+      assert(await page.locator(`[data-virtual-row="${id}"]`).locator('[aria-label="当前片段回听控制"]').count() === 1, `Bar did not follow segment ${index}/${kind}`)
+      assert(await page.getByRole('slider', { name: `${label}回听进度`, exact: true }).isVisible(), 'The current track has no visible seek slider')
+      observed.push({ index, kind, inlineBars: await bars.count() })
+    }
+    return observed
+  })
+
+  await check('Review pointer scrubbing immediately updates its clock and maps source and target time', async () => {
+    await startReview()
+    await button('回听片段 2 原文').click()
+    await button('暂停回听').waitFor()
+    const source = page.getByRole('slider', { name: '原文回听进度', exact: true })
+    await watchSlider(source, 'source')
+    await dragRange(source, .25, .66)
+    const sourceSamples = (await state()).inputSamples.filter(sample => sample.kind === 'source')
+    verifySamples(sourceSamples, 5, true)
+    await button('回听片段 1 译文').click()
+    await button('暂停回听').waitFor()
+    const target = page.getByRole('slider', { name: '译文回听进度', exact: true })
+    await watchSlider(target, 'target')
+    await dragRange(target, .2, .62)
+    const targetSamples = (await state()).inputSamples.filter(sample => sample.kind === 'target')
+    verifySamples(targetSamples, 0, true)
+    return { sourceSamples: sourceSamples.length, targetSamples: targetSamples.length, lastSource: sourceSamples.at(-1), lastTarget: targetSamples.at(-1) }
+  })
+
+  await check('Review can replay a source segment after seeking to its end', async () => {
+    await startReview()
+    await button('回听片段 2 原文').click()
+    await button('暂停回听').waitFor()
+    const source = page.getByRole('slider', { name: '原文回听进度', exact: true })
+    await source.focus()
+    await page.keyboard.press('End')
+    await button('继续回听').waitFor()
+    const ended = await audioState(0)
+    assert(Math.abs(ended.currentTime - 11) < .05 && ended.paused, `Source did not stop at the exact segment boundary: ${JSON.stringify(ended)}`)
+    await button('继续回听').click()
+    await button('暂停回听').waitFor()
+    const replay = await audioState(0)
+    assert(!replay.paused && replay.currentTime >= 5 && replay.currentTime < 5.6, `Replay stayed at the segment end: ${JSON.stringify(replay)}`)
+    return { ended, replay }
+  })
+
+  await check('Studio supports native range and waveform drag while the source is playing', async () => {
+    await startStudio('blind')
+    await button('开始练习').click()
+    await phase('播放原文中').waitFor()
+    const range = page.getByRole('slider', { name: '原声进度', exact: true })
+    assert(await range.isEnabled(), 'Source range remains disabled during playback')
+    await watchSlider(range, 'studio')
+    await dragRange(range, .25, .52)
+    verifySamples((await state()).inputSamples.filter(sample => sample.kind === 'studio'), 0, false)
+    const ranged = await audioState(0)
+    await dragWave(.56, .32)
+    const waved = await audioState(0)
+    assert(!waved.paused && Math.abs(waved.currentTime - 5.12) < .45, `Waveform drag did not seek during playback: ${JSON.stringify(waved)}`)
+    assert(await phase('播放原文中').isVisible(), 'Seeking unexpectedly left source playback')
+    return { ranged, waved, microphoneRequests: (await state()).microphoneRequests }
+  })
+
+  await check('Studio rewinds before a preset cue, pauses at that cue, and locks seeking while recording', async () => {
+    await startStudio('preset')
+    await button('开始练习').click()
+    await phase('播放原文中').waitFor()
+    const range = page.getByRole('slider', { name: '原声进度', exact: true })
+    await watchSlider(range, 'studio')
+    await dragRange(range, .3, .4) // Skip the first cue, still below the second.
+    await dragRange(range, .35, .18) // Rewind before the first cue.
+    const samples = (await state()).inputSamples
+    const rewoundStart = samples.at(-1).requested
+    assert(rewoundStart > 1000 && rewoundStart < 4000, `Test did not rewind before the first cue: ${rewoundStart}`)
+    await phase('译员录音中').waitFor()
+    const stopped = await audioState(0)
+    assert(stopped.paused && Math.abs(stopped.currentTime - 4) < .015, `Preset rewind missed its exact cue: ${JSON.stringify(stopped)}`)
+    assert(await range.isDisabled(), 'Source range is enabled while recording')
+    await dragWave(.25, .65)
+    const afterDrag = await audioState(0)
+    assert(afterDrag.paused && Math.abs(afterDrag.currentTime - 4) < .015, `Waveform changed source position during recording: ${JSON.stringify(afterDrag)}`)
+    if (await button('切换至浅色外观').count()) await button('切换至浅色外观').click()
+    await page.screenshot({ path: 'output/playwright/hig-upgrade/light-studio-recording.png', animations: 'disabled' })
+    await button('切换至深色外观').click()
+    await page.screenshot({ path: 'output/playwright/hig-upgrade/dark-studio-recording.png', animations: 'disabled' })
+    return { rewoundStart, stopped, lockedAfterWaveDrag: afterDrag }
+  })
+
+  await check('Studio waveform drag cannot seek before an already saved source interval', async () => {
+    await startStudio('continuation')
+    await button('开始练习').click()
+    await phase('播放原文中').waitFor()
+    await dragWave(.4, .08)
+    await refreshed()
+    const current = await audioState(0)
+    const uiTimeMs = Number(await page.getByRole('slider', { name: '原声进度', exact: true }).inputValue())
+    assert(current.currentTime >= 5 && uiTimeMs >= 5000, `WaveSurfer bypassed the saved boundary: ${JSON.stringify({ current, uiTimeMs })}`)
+    assert(Math.abs(current.currentTime * 1000 - uiTimeMs) < 150, 'Displayed position and source media diverged after bounded waveform seek')
+    return { current, uiTimeMs }
+  })
+
+  await check('Adding a cue on the waveform preserves the selected source start', async () => {
+    await startStudio('cue-edit')
+    const range = page.getByRole('slider', { name: '原声进度', exact: true })
+    const before = await audioState(0)
+    await button('在波形上打点').click()
+    const wave = page.locator('.waveform [part="wrapper"]')
+    const box = await wave.boundingBox()
+    assert(box, 'Waveform is missing')
+    await page.mouse.click(box.x + box.width * .42, box.y + box.height * .7)
+    await page.waitForFunction(() => document.querySelectorAll('[aria-label^="删除打点"]').length === 3)
+    const after = await audioState(0)
+    assert(Math.abs(after.currentTime - before.currentTime) < .01 && Number(await range.inputValue()) === 0, `Adding a cue also moved the source start: ${JSON.stringify({ before, after })}`)
+    return { before, after, cueCount: await page.locator('[aria-label^="删除打点"]').count() }
+  })
+
+  return { passed: results.every(item => item.pass), results }
+}

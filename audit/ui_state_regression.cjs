@@ -44,6 +44,7 @@ async (page) => {
     const playable = silentWav()
     const unsupported = 'data:audio/wav;base64,bm90LWEtd2F2'
     Object.defineProperty(navigator.mediaDevices, 'getUserMedia', {
+      configurable: true,
       value: async () => {
         state.microphoneRequests++
         const context = new AudioContext()
