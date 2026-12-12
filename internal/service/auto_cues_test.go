@@ -14,11 +14,12 @@ import (
 	"github.com/google/uuid"
 )
 
-func TestExplicitlyClearedPresetCannotBeAutomaticallyRestored(t *testing.T) {
+func TestExplicitAutoGenerationReplacesPresetsAndCanRunAfterClear(t *testing.T) {
 	w := testWorkspace(t, t.TempDir())
 	segments := NewSegmentService(w)
 	studio := NewSessionService(w)
 	material := restartTestMaterial(t, w)
+	prepareAutoCueFixture(t, w, material.ID)
 	first, err := studio.CreateSessionFromMaterial(material.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -27,8 +28,18 @@ func TestExplicitlyClearedPresetCannotBeAutomaticallyRestored(t *testing.T) {
 		t.Fatal(err)
 	}
 	var autoMarked bool
-	if err := w.db.QueryRow(`SELECT auto_marked FROM materials WHERE id=?`, material.ID).Scan(&autoMarked); err != nil || !autoMarked {
-		t.Fatalf("manual cue save did not mark material handled: %t, %v", autoMarked, err)
+	if err := w.db.QueryRow(`SELECT auto_marked FROM materials WHERE id=?`, material.ID).Scan(&autoMarked); err != nil || autoMarked {
+		t.Fatalf("manual cue persistence still depends on the legacy marker: %t, %v", autoMarked, err)
+	}
+	if _, err := w.db.Exec(`UPDATE materials SET auto_marked=1 WHERE id=?`, material.ID); err != nil {
+		t.Fatal(err)
+	}
+	got, err := segments.AutoGenerateCuePoints(first.ID)
+	if err != nil || !slices.Equal(got, []int64{4700}) {
+		t.Fatalf("explicit generation did not replace manual points despite legacy marker: %v, %v", got, err)
+	}
+	if got, err := segments.GetCuePoints(first.ID); err != nil || !slices.Equal(got, []int64{4700}) {
+		t.Fatalf("generated points were not persisted to the current session: %v, %v", got, err)
 	}
 	if _, err := segments.SetCuePoints(first.ID, []int64{}); err != nil {
 		t.Fatal(err)
@@ -37,31 +48,36 @@ func TestExplicitlyClearedPresetCannotBeAutomaticallyRestored(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := segments.AutoMarkCuePoints(second.ID)
-	if err != nil || len(got) != 0 {
-		t.Fatalf("auto-mark restored explicitly cleared points: %v, %v", got, err)
+	got, err = segments.AutoGenerateCuePoints(second.ID)
+	if err != nil || !slices.Equal(got, []int64{4700}) {
+		t.Fatalf("explicit generation after clearing did not recreate points: %v, %v", got, err)
 	}
-	if got, err := segments.GetCuePoints(second.ID); err != nil || len(got) != 0 {
-		t.Fatalf("new practice did not preserve explicit empty preset: %v, %v", got, err)
+	if got, err := segments.GetCuePoints(second.ID); err != nil || !slices.Equal(got, []int64{4700}) {
+		t.Fatalf("regenerated points were not persisted: %v, %v", got, err)
 	}
 }
 
-func TestAutoMarkReturnsExistingUserPresetsWithoutReplacingThem(t *testing.T) {
-	w := testWorkspace(t, t.TempDir())
-	segments := NewSegmentService(w)
-	studio := NewSessionService(w)
-	material := restartTestMaterial(t, w)
-	first, err := studio.CreateSessionFromMaterial(material.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := []int64{450, 1500, 2500}
-	if _, err := segments.SetCuePoints(first.ID, want); err != nil {
-		t.Fatal(err)
-	}
-	got, err := segments.AutoMarkCuePoints(first.ID)
-	if err != nil || !slices.Equal(got, want) {
-		t.Fatalf("auto-mark changed existing manual points: %v, %v", got, err)
+func TestGeneratedCueValidationRequiresStrictInRangeOrder(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		points   []int64
+		duration int64
+		valid    bool
+	}{
+		{name: "empty", points: []int64{}, duration: 1000, valid: true},
+		{name: "strictly increasing", points: []int64{1, 250, 999}, duration: 1000, valid: true},
+		{name: "zero", points: []int64{0}, duration: 1000},
+		{name: "duration endpoint", points: []int64{1000}, duration: 1000},
+		{name: "duplicate", points: []int64{200, 200}, duration: 1000},
+		{name: "descending", points: []int64{300, 200}, duration: 1000},
+		{name: "invalid duration", points: []int64{}, duration: 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			err := validateGeneratedCuePoints(test.points, test.duration)
+			if (err == nil) != test.valid {
+				t.Fatalf("validation error = %v, want valid=%t", err, test.valid)
+			}
+		})
 	}
 }
 
@@ -95,8 +111,8 @@ func TestWaveformAndAutoCueAnalysisShareEnergyCache(t *testing.T) {
 		t.Fatalf("waveform did not create energy cache: %v", err)
 	}
 	segments := NewSegmentService(w)
-	points, err := segments.AutoMarkCuePoints(session.ID)
-	if err != nil || !slices.Equal(points, []int64{4000}) {
+	points, err := segments.AutoGenerateCuePoints(session.ID)
+	if err != nil || !slices.Equal(points, []int64{4700}) {
 		t.Fatalf("automatic cue detection returned %v: %v", points, err)
 	}
 	cacheAfter, err := os.Stat(cachePath)
@@ -111,8 +127,8 @@ func TestWaveformAndAutoCueAnalysisShareEnergyCache(t *testing.T) {
 		t.Fatal(err)
 	}
 	points, err = segments.AutoMarkCuePoints(restarted.ID)
-	if err != nil || len(points) != 0 {
-		t.Fatalf("explicitly cleared points were regenerated from cache: %v, %v", points, err)
+	if err != nil || !slices.Equal(points, []int64{4700}) {
+		t.Fatalf("explicit regeneration did not reuse the cached envelope after clearing: %v, %v", points, err)
 	}
 }
 
@@ -127,7 +143,7 @@ func TestEnergyCacheValidatesSourceFingerprintAndPayload(t *testing.T) {
 		t.Fatal(err)
 	}
 	cache := filepath.Join(root, "cache", "energy", "sample.bin")
-	want := []int8{-127, -40, -20, 0}
+	want := []media.EnergyFrame{{RMSDB: -127, PeakDB: -127}, {RMSDB: -40, PeakDB: -37}, {RMSDB: -20, PeakDB: -18}, {RMSDB: 0, PeakDB: 0}}
 	if err := writeEnergyCache(cache, info, 60000, want); err != nil {
 		t.Fatal(err)
 	}
@@ -230,9 +246,10 @@ func BenchmarkReadEnergyCacheHour(b *testing.B) {
 		b.Fatal(err)
 	}
 	cache := filepath.Join(root, "cache", "energy", "sample.bin")
-	energy := make([]int8, 180000)
+	energy := make([]media.EnergyFrame, 180000)
 	for index := range energy {
-		energy[index] = int8(-60 + index%40)
+		level := int8(-60 + index%40)
+		energy[index] = media.EnergyFrame{RMSDB: level, PeakDB: level + 4}
 	}
 	if err := writeEnergyCache(cache, info, 3600000, energy); err != nil {
 		b.Fatal(err)
@@ -257,12 +274,12 @@ func BenchmarkCachedAutoCueHour(b *testing.B) {
 		b.Fatal(err)
 	}
 	cache := filepath.Join(root, "cache", "energy", "sample.bin")
-	energy := make([]int8, 180000)
+	energy := make([]media.EnergyFrame, 180000)
 	for index := range energy {
 		if index%10000 < 8000 {
-			energy[index] = -22
+			energy[index] = media.EnergyFrame{RMSDB: -22, PeakDB: -18}
 		} else {
-			energy[index] = -127
+			energy[index] = media.EnergyFrame{RMSDB: -127, PeakDB: -127}
 		}
 	}
 	if err := writeEnergyCache(cache, info, 3600000, energy); err != nil {
@@ -306,4 +323,16 @@ func autoCueFixtureWAV() []byte {
 	binary.LittleEndian.PutUint32(wav[40:44], uint32(len(pcm)))
 	copy(wav[44:], pcm)
 	return wav
+}
+
+func prepareAutoCueFixture(t *testing.T, w *Workspace, materialID string) {
+	t.Helper()
+	data := autoCueFixtureWAV()
+	path := filepath.Join(w.paths.LibraryDir(), materialID+".wav")
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.db.Exec(`UPDATE materials SET duration_ms=10800,size_bytes=? WHERE id=?`, len(data), materialID); err != nil {
+		t.Fatal(err)
+	}
 }

@@ -218,6 +218,7 @@ interface Services {
     ListSegments(sessionID: string): Promise<Segment[]>
     GetCuePoints(sessionID: string): Promise<number[]>
     SetCuePoints(sessionID: string, times: number[]): Promise<number[]>
+    AutoGenerateCuePoints(sessionID: string): Promise<number[]>
     AutoMarkCuePoints(sessionID: string): Promise<number[]>
     CancelAutoMarkCuePoints(sessionID: string): Promise<void>
     SaveRecording(sessionID: string, start: number, end: number, wav: string): Promise<Segment>

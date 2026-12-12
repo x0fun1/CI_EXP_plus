@@ -32,7 +32,7 @@ jobs:
           {
             echo "stamp=$stamp"
             echo "tag=$tag"
-            echo "title=build $build_date"
+            echo "title=build $stamp"
           } >> "$GITHUB_OUTPUT"
 
   build-windows:

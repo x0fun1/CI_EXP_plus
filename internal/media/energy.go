@@ -16,17 +16,22 @@ const energyFrameSamples = 160
 const energyFrameBytes = energyFrameSamples * 2
 const energyFramesPerChunk = 512
 
+type EnergyFrame struct {
+	RMSDB  int8
+	PeakDB int8
+}
+
 type energyChunk struct {
 	start int
 	pcm   []byte
 }
 
 type energyResult struct {
-	start int
-	db    []int8
+	start  int
+	frames []EnergyFrame
 }
 
-func EnergyEnvelope(ctx context.Context, input string) ([]int8, error) {
+func EnergyEnvelope(ctx context.Context, input string) ([]EnergyFrame, error) {
 	binaryPath, err := Tool("ffmpeg")
 	if err != nil {
 		return nil, err
@@ -57,21 +62,21 @@ func EnergyEnvelope(ctx context.Context, input string) ([]int8, error) {
 				if processCtx.Err() != nil {
 					continue
 				}
-				results <- energyResult{start: chunk.start, db: rmsFrames(chunk.pcm)}
+				results <- energyResult{start: chunk.start, frames: energyFrames(chunk.pcm)}
 			}
 		}()
 	}
-	envelope := make([]int8, 0, 4096)
+	envelope := make([]EnergyFrame, 0, 4096)
 	var collector sync.WaitGroup
 	collector.Add(1)
 	go func() {
 		defer collector.Done()
 		for result := range results {
-			end := result.start + len(result.db)
+			end := result.start + len(result.frames)
 			if end > len(envelope) {
-				envelope = append(envelope, make([]int8, end-len(envelope))...)
+				envelope = append(envelope, make([]EnergyFrame, end-len(envelope))...)
 			}
-			copy(envelope[result.start:end], result.db)
+			copy(envelope[result.start:end], result.frames)
 		}
 	}()
 
@@ -118,57 +123,59 @@ func EnergyEnvelope(ctx context.Context, input string) ([]int8, error) {
 	return envelope, nil
 }
 
-func rmsFrames(pcm []byte) []int8 {
+func energyFrames(pcm []byte) []EnergyFrame {
 	frames := (len(pcm) + energyFrameBytes - 1) / energyFrameBytes
-	out := make([]int8, frames)
+	out := make([]EnergyFrame, frames)
 	for frame := range frames {
 		start := frame * energyFrameBytes
 		end := min(len(pcm), start+energyFrameBytes)
 		var sum uint64
+		var peak int64
 		samples := 0
 		for offset := start; offset+1 < end; offset += 2 {
 			sample := int64(int16(binary.LittleEndian.Uint16(pcm[offset : offset+2])))
-			sum += uint64(sample * sample)
+			magnitude := sample
+			if magnitude < 0 {
+				magnitude = -magnitude
+			}
+			sum += uint64(magnitude * magnitude)
+			peak = max(peak, magnitude)
 			samples++
 		}
-		if samples == 0 || sum == 0 {
-			out[frame] = -127
+		if samples == 0 {
+			out[frame] = EnergyFrame{RMSDB: -127, PeakDB: -127}
 			continue
 		}
 		rms := math.Sqrt(float64(sum) / float64(samples))
-		decibels := int(math.Round(20 * math.Log10(rms/32768)))
-		out[frame] = int8(max(-127, min(0, decibels)))
+		out[frame] = EnergyFrame{RMSDB: dbFS(rms), PeakDB: dbFS(float64(peak))}
 	}
 	return out
 }
 
-func SilenceCuePoints(energy []int8, durationMs int64) []int64 {
+func dbFS(amplitude float64) int8 {
+	if amplitude <= 0 {
+		return -127
+	}
+	decibels := int(math.Round(20 * math.Log10(amplitude/32768)))
+	return int8(max(-127, min(0, decibels)))
+}
+
+func SilenceCuePoints(energy []EnergyFrame, durationMs int64) []int64 {
 	const frameMs = int64(20)
 	const minimumVoiceFrames = 6
-	const minimumPauseFrames = 100
-	const minimumCueMs = int64(3000)
+	const shortGapFrames = 6
+	const minimumPauseMs = int64(2500)
+	const silenceGuardMs = int64(700)
+	const silenceRMSDB = int8(-68)
+	const silencePeakDB = int8(-54)
 
 	if len(energy) < minimumVoiceFrames*2 || durationMs <= 0 {
 		return []int64{}
 	}
-	var histogram [128]int
-	for _, level := range energy {
-		histogram[int(max(-127, min(0, level)))+127]++
-	}
-	percentile := max(0, len(energy)/20)
-	noiseFloor := -127
-	for index, count := range histogram {
-		percentile -= count
-		if percentile < 0 {
-			noiseFloor = index - 127
-			break
-		}
-	}
-	threshold := max(-60, min(-48, noiseFloor+10))
 
 	active := make([]bool, len(energy))
-	for index, level := range energy {
-		active[index] = int(level) >= threshold
+	for index, frame := range energy {
+		active[index] = frame.RMSDB > silenceRMSDB || frame.PeakDB > silencePeakDB
 	}
 	for index := 0; index < len(active); {
 		if active[index] {
@@ -179,7 +186,7 @@ func SilenceCuePoints(energy []int8, durationMs int64) []int64 {
 		for index < len(active) && !active[index] {
 			index++
 		}
-		if start > 0 && index < len(active) && index-start <= 6 {
+		if start > 0 && index < len(active) && index-start <= shortGapFrames {
 			for fill := start; fill < index; fill++ {
 				active[fill] = true
 			}
@@ -213,10 +220,10 @@ func SilenceCuePoints(energy []int8, durationMs int64) []int64 {
 			index++
 		}
 		if previousEnd >= 0 {
-			pauseFrames := start - previousEnd
-			cueMs := int64(previousEnd) * frameMs
-			if pauseFrames >= minimumPauseFrames && cueMs >= minimumCueMs && cueMs < durationMs &&
-				(len(cues) == 0 || cueMs-cues[len(cues)-1] >= minimumCueMs) {
+			pauseMs := int64(start-previousEnd) * frameMs
+			cueMs := int64(previousEnd)*frameMs + silenceGuardMs
+			if pauseMs > minimumPauseMs && cueMs > 0 && cueMs < durationMs &&
+				(len(cues) == 0 || cueMs > cues[len(cues)-1]) {
 				cues = append(cues, cueMs)
 			}
 		}
@@ -228,20 +235,20 @@ func SilenceCuePoints(energy []int8, durationMs int64) []int64 {
 	return cues
 }
 
-func EnergyPeaks(energy []int8, durationMs int64, buckets int) ([]float32, error) {
+func EnergyPeaks(energy []EnergyFrame, durationMs int64, buckets int) ([]float32, error) {
 	if len(energy) == 0 || durationMs <= 0 || buckets <= 0 {
 		return nil, errors.New("波形参数无效")
 	}
 	peaks := make([]float32, buckets*2)
-	for index, level := range energy {
+	for index, frame := range energy {
 		start := min(buckets-1, int(float64(index)*20*float64(buckets)/float64(durationMs)))
 		end := min(buckets, int(math.Ceil(float64(index+1)*20*float64(buckets)/float64(durationMs))))
 		if end <= start {
 			end = start + 1
 		}
 		amplitude := float32(0)
-		if level > -127 {
-			amplitude = float32(math.Pow(10, float64(level)/20))
+		if frame.PeakDB > -127 {
+			amplitude = float32(math.Pow(10, float64(frame.PeakDB)/20))
 		}
 		for bucket := start; bucket < end; bucket++ {
 			peaks[bucket*2] = max(peaks[bucket*2], amplitude)

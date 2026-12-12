@@ -19,7 +19,7 @@ async (page) => {
       durationMs, mediaType: 'audio', mediaPath: 'synthetic.wav', materialId: 'synthetic', createdAt, updatedAt: createdAt,
     }
     const state = window.uiPlaybackState = {
-      microphoneRequests: 0, sourceRequests: 0, saved: [], savedCues: [], inputSamples: [],
+      microphoneRequests: 0, sourceRequests: 0, saved: [], savedCues: [], inputSamples: [], autoCueCalls: 0, autoCueCancels: 0,
     }
     const part = (id, index, start, end, targetDurationMs = 2100) => ({
       id, sessionId: old.id, seqIndex: index, sourceStartMs: start, sourceEndMs: end,
@@ -72,6 +72,12 @@ async (page) => {
         ListSegments: async () => mode === 'review' ? reviewParts : mode === 'continuation' ? [part('completed-a', 1, 0, 5000)] : [],
         GetCuePoints: async () => mode === 'preset' || mode === 'cue-edit' ? [4000, 9000] : [],
         SetCuePoints: async (_id, points) => { state.savedCues = [...points]; return points },
+        AutoGenerateCuePoints: async () => {
+          state.autoCueCalls++
+          await new Promise(resolve => setTimeout(resolve, 260))
+          return [6000, 12000]
+        },
+        CancelAutoMarkCuePoints: async () => { state.autoCueCancels++ },
         RecordingURL: async id => target.get(id),
         SaveRecording: async (sessionID, start, end, wav) => {
           state.saved.push({ sessionID, start, end, bytes: atob(wav).length, paused: document.querySelector('audio').paused })
@@ -175,6 +181,40 @@ async (page) => {
       if (checkClock) assert(Math.abs(parsedClock(sample.label) - sample.requested / 1000) < .05, `Displayed time did not update with input: ${JSON.stringify(sample)}`)
     }
   }
+
+  await check('Preset cues load without analysis; manual points require replacement confirmation', async () => {
+    await startStudio('preset')
+    assert((await state()).autoCueCalls === 0, 'Opening preset mode silently started auto analysis')
+    const auto = button('自动打点')
+    await auto.click()
+    await page.getByRole('dialog', { name: '替换预设打点？' }).getByText('当前已有 2 个打点，重新自动打点将替换现有打点。').waitFor()
+    await button('取消').click()
+    assert((await state()).autoCueCalls === 0, 'Canceling replacement started generation')
+    assert(await page.locator('[aria-label^="删除打点"]').count() === 2, 'Canceling replacement changed existing cues')
+    await auto.click()
+    await button('替换打点').click()
+    await page.getByText('已自动添加 2 个打点', { exact: true }).waitFor()
+    assert((await state()).autoCueCalls === 1, 'Confirmed action did not run exactly once')
+    assert(await page.locator('[aria-label^="删除打点"]').count() === 2, 'Generated cue list did not replace the old entries')
+    assert(await button('定位打点 1').textContent().then(text => text.includes('00:06.00')), 'The first generated cue was not rendered')
+    await button('清空所有预设打点').click()
+    assert(await page.locator('[aria-label^="删除打点"]').count() === 0, 'Clear all did not remove the generated points')
+    await button('自动打点').click()
+    await page.getByText('已自动添加 2 个打点', { exact: true }).waitFor()
+    assert((await state()).autoCueCalls === 2, 'Regeneration after clearing did not run exactly once')
+    return { state: await state(), generated: await page.locator('[aria-label^="定位打点"]').allTextContents() }
+  })
+
+  await check('An empty preset can be generated directly after entering the mode', async () => {
+    await startStudio('preset-empty')
+    assert(await button('实时盲听').getAttribute('aria-pressed') === 'true', 'Empty preset should begin in blind mode')
+    await button('预设打点').click()
+    assert((await state()).autoCueCalls === 0, 'Entering an empty preset silently started auto analysis')
+    await button('自动打点').click()
+    await page.getByText('已自动添加 2 个打点', { exact: true }).waitFor()
+    assert((await state()).autoCueCalls === 1, 'Explicit empty-preset action did not run')
+    return { state: await state(), generated: await page.locator('[aria-label^="定位打点"]').allTextContents() }
+  })
 
   await check('Review renders one control bar in the selected source or target segment', async () => {
     await startReview()

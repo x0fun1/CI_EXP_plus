@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"database/sql"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -20,14 +19,17 @@ import (
 
 const energyCacheHeaderSize = 72
 
-var energyCacheMagic = [8]byte{'C', 'I', 'E', 'N', 'R', 'G', '0', '2'}
+var energyCacheMagic = [8]byte{'C', 'I', 'E', 'N', 'R', 'G', '0', '3'}
 
 type cueAnalysisTask struct {
 	cancel context.CancelFunc
 	done   chan struct{}
 }
 
-func (s *SegmentService) AutoMarkCuePoints(sessionID string) ([]int64, error) {
+// AutoGenerateCuePoints analyzes the source audio and replaces the saved
+// preset for both this session and its source material. Existing presets do
+// not suppress this explicitly requested operation.
+func (s *SegmentService) AutoGenerateCuePoints(sessionID string) ([]int64, error) {
 	if !validID(sessionID) {
 		return nil, errors.New("练习编号无效")
 	}
@@ -36,7 +38,12 @@ func (s *SegmentService) AutoMarkCuePoints(sessionID string) ([]int64, error) {
 		return nil, err
 	}
 	defer release()
-	return s.autoMarkCuePoints(ctx, sessionID)
+	return s.autoGenerateCuePoints(ctx, sessionID)
+}
+
+// AutoMarkCuePoints remains as a compatibility alias for older Wails clients.
+func (s *SegmentService) AutoMarkCuePoints(sessionID string) ([]int64, error) {
+	return s.AutoGenerateCuePoints(sessionID)
 }
 
 func (s *SegmentService) beginCueAnalysis(sessionID string) (context.Context, func(), error) {
@@ -91,57 +98,30 @@ func (s *SegmentService) CancelAutoMarkCuePoints(sessionID string) {
 	}
 }
 
-func (s *SegmentService) autoMarkCuePoints(ctx context.Context, sessionID string) ([]int64, error) {
+func (s *SegmentService) autoGenerateCuePoints(ctx context.Context, sessionID string) ([]int64, error) {
 	session, err := db.Session(ctx, s.w.db, sessionID)
 	if err != nil {
 		return nil, missing(err, "练习")
 	}
-	current, err := s.w.sessionCuePointsJSON(ctx, s.w.db, sessionID)
-	if err != nil {
-		return nil, err
+	if session.DurationMs <= 0 {
+		return nil, errors.New("原声时长无效，无法自动打点")
 	}
-	if session.MaterialID == "" {
-		return decodeCuePoints(current)
-	}
-	if !validID(session.MaterialID) {
+	if session.MaterialID != "" && !validID(session.MaterialID) {
 		return nil, errors.New("素材编号无效")
 	}
-	var saved sql.NullString
-	var autoMarked bool
-	if err := s.w.db.QueryRowContext(ctx, `SELECT cue_points_json,COALESCE(auto_marked,0) FROM materials WHERE id=?`, session.MaterialID).
-		Scan(&saved, &autoMarked); err != nil {
-		return nil, missing(err, "原练习素材")
-	}
-	if saved.Valid {
-		points, err := decodeCuePoints(saved)
-		if err != nil {
-			return nil, err
-		}
-		if !autoMarked {
-			if _, err := s.w.db.ExecContext(ctx, `UPDATE materials SET auto_marked=1 WHERE id=? AND cue_points_json IS NOT NULL`, session.MaterialID); err != nil {
-				return nil, err
-			}
-		}
-		return points, nil
-	}
-	if current.Valid {
-		points, err := decodeCuePoints(current)
-		if err != nil {
-			return nil, err
-		}
-		if _, err := s.w.db.ExecContext(ctx, `UPDATE materials SET auto_marked=1 WHERE id=?`, session.MaterialID); err != nil {
-			return nil, err
-		}
-		return points, nil
-	}
-	if autoMarked {
-		return []int64{}, nil
-	}
 
-	if err := s.w.lockLibraryRead(ctx); err != nil {
-		return nil, err
+	readLockHeld := false
+	if session.MaterialID != "" {
+		if err := s.w.lockLibraryRead(ctx); err != nil {
+			return nil, err
+		}
+		readLockHeld = true
 	}
-	defer s.w.libraryRead.RUnlock()
+	defer func() {
+		if readLockHeld {
+			s.w.libraryRead.RUnlock()
+		}
+	}()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -149,7 +129,12 @@ func (s *SegmentService) autoMarkCuePoints(ctx context.Context, sessionID string
 	if err != nil {
 		return nil, fmt.Errorf("无法读取原练习素材: %w", err)
 	}
-	energy, err := cachedMaterialEnergy(ctx, s.w.root, session.MaterialID, source, session.DurationMs, s.w.report)
+	var energy []media.EnergyFrame
+	if session.MaterialID != "" {
+		energy, err = cachedMaterialEnergy(ctx, s.w.root, session.MaterialID, source, session.DurationMs, s.w.report)
+	} else {
+		energy, err = media.EnergyEnvelope(ctx, source)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -157,38 +142,63 @@ func (s *SegmentService) autoMarkCuePoints(ctx context.Context, sessionID string
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if err := validateGeneratedCuePoints(points, session.DurationMs); err != nil {
+		return nil, err
+	}
+	if points == nil {
+		points = []int64{}
+	}
 	encoded, err := json.Marshal(points)
 	if err != nil {
 		return nil, err
 	}
+	// Material deletion takes files before the library write lock. Release the
+	// library read lock before acquiring files for the database commit to keep
+	// that lock order consistent and avoid deadlock with a concurrent purge.
+	if readLockHeld {
+		s.w.libraryRead.RUnlock()
+		readLockHeld = false
+	}
 	return s.commitAutoCuePoints(ctx, session, string(encoded), points)
 }
 
+func validateGeneratedCuePoints(points []int64, durationMs int64) error {
+	if durationMs <= 0 {
+		return errors.New("原声时长无效，无法保存预设打点")
+	}
+	previous := int64(0)
+	for _, point := range points {
+		if point <= previous || point >= durationMs {
+			return errors.New("自动打点结果必须严格位于原声时间轴内、升序且无重复")
+		}
+		previous = point
+	}
+	return nil
+}
+
 func (s *SegmentService) commitAutoCuePoints(ctx context.Context, session model.Session, encoded string, points []int64) ([]int64, error) {
+	s.w.files.Lock()
+	defer s.w.files.Unlock()
 	tx, err := s.w.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
-	var saved sql.NullString
-	var autoMarked bool
-	if err := tx.QueryRowContext(ctx, `SELECT cue_points_json,COALESCE(auto_marked,0) FROM materials WHERE id=?`, session.MaterialID).
-		Scan(&saved, &autoMarked); err != nil {
-		return nil, missing(err, "原练习素材")
+	current, err := db.Session(ctx, tx, session.ID)
+	if err != nil {
+		return nil, missing(err, "练习")
 	}
-	if saved.Valid {
-		return decodeCuePoints(saved)
+	if current.MaterialID != session.MaterialID || current.DurationMs != session.DurationMs {
+		return nil, errors.New("练习素材在自动打点期间发生变化，请重新尝试")
 	}
-	if autoMarked {
-		return []int64{}, nil
+	if session.MaterialID != "" {
+		result, err := tx.ExecContext(ctx, `UPDATE materials SET cue_points_json=? WHERE id=?`, encoded, session.MaterialID)
+		if err := changed(result, err, "原练习素材"); err != nil {
+			return nil, err
+		}
 	}
-	result, err := tx.ExecContext(ctx, `UPDATE materials SET cue_points_json=?,auto_marked=1
-		WHERE id=? AND auto_marked=0 AND cue_points_json IS NULL`, encoded, session.MaterialID)
-	if err := changed(result, err, "原练习素材"); err != nil {
-		return nil, err
-	}
-	if _, err := tx.ExecContext(ctx, `UPDATE sessions SET cue_points_json=?
-		WHERE id=? AND material_id=? AND cue_points_json IS NULL`, encoded, session.ID, session.MaterialID); err != nil {
+	result, err := tx.ExecContext(ctx, `UPDATE sessions SET cue_points_json=? WHERE id=?`, encoded, session.ID)
+	if err := changed(result, err, "练习"); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -197,7 +207,7 @@ func (s *SegmentService) commitAutoCuePoints(ctx context.Context, session model.
 	return points, nil
 }
 
-func cachedMaterialEnergy(ctx context.Context, dataDir, materialID, source string, durationMs int64, report func(error)) ([]int8, error) {
+func cachedMaterialEnergy(ctx context.Context, dataDir, materialID, source string, durationMs int64, report func(error)) ([]media.EnergyFrame, error) {
 	if !validID(materialID) || durationMs <= 0 {
 		return nil, errors.New("自动打点素材参数无效")
 	}
@@ -232,7 +242,7 @@ func cachedMaterialEnergy(ctx context.Context, dataDir, materialID, source strin
 	return energy, nil
 }
 
-func readEnergyCache(path string, source os.FileInfo, durationMs int64) ([]int8, bool) {
+func readEnergyCache(path string, source os.FileInfo, durationMs int64) ([]media.EnergyFrame, bool) {
 	data, err := os.ReadFile(path)
 	if err != nil || len(data) < energyCacheHeaderSize || !bytes.Equal(data[:8], energyCacheMagic[:]) {
 		return nil, false
@@ -243,32 +253,33 @@ func readEnergyCache(path string, source os.FileInfo, durationMs int64) ([]int8,
 		return nil, false
 	}
 	frames := binary.LittleEndian.Uint64(data[32:40])
-	if frames == 0 || frames != uint64(len(data)-energyCacheHeaderSize) {
+	if frames == 0 || frames > uint64(^uint(0)>>1)/2 || frames*2 != uint64(len(data)-energyCacheHeaderSize) {
 		return nil, false
 	}
 	digest := sha256.Sum256(data[energyCacheHeaderSize:])
 	if !bytes.Equal(data[40:72], digest[:]) {
 		return nil, false
 	}
-	energy := make([]int8, int(frames))
-	for i, value := range data[energyCacheHeaderSize:] {
-		energy[i] = int8(value)
+	energy := make([]media.EnergyFrame, int(frames))
+	for i := range energy {
+		energy[i] = media.EnergyFrame{RMSDB: int8(data[energyCacheHeaderSize+i*2]), PeakDB: int8(data[energyCacheHeaderSize+i*2+1])}
 	}
 	return energy, true
 }
 
-func writeEnergyCache(path string, source os.FileInfo, durationMs int64, energy []int8) error {
+func writeEnergyCache(path string, source os.FileInfo, durationMs int64, energy []media.EnergyFrame) error {
 	if len(energy) == 0 {
 		return errors.New("能量包络为空")
 	}
-	data := make([]byte, energyCacheHeaderSize+len(energy))
+	data := make([]byte, energyCacheHeaderSize+len(energy)*2)
 	copy(data[:8], energyCacheMagic[:])
 	binary.LittleEndian.PutUint64(data[8:16], uint64(source.Size()))
 	binary.LittleEndian.PutUint64(data[16:24], uint64(source.ModTime().UnixNano()))
 	binary.LittleEndian.PutUint64(data[24:32], uint64(durationMs))
 	binary.LittleEndian.PutUint64(data[32:40], uint64(len(energy)))
-	for i, value := range energy {
-		data[energyCacheHeaderSize+i] = byte(value)
+	for i, frame := range energy {
+		data[energyCacheHeaderSize+i*2] = byte(frame.RMSDB)
+		data[energyCacheHeaderSize+i*2+1] = byte(frame.PeakDB)
 	}
 	digest := sha256.Sum256(data[energyCacheHeaderSize:])
 	copy(data[40:72], digest[:])
