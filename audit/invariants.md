@@ -28,3 +28,11 @@
 ## LLM 协议与预算
 
 设 `B = MaxContextTokens - MaxOutputTokens`。对于成功生成的提示词，两个有效 UTF‑8 字符串必须满足 `len(system)+len(user)+48 <= B`，模板重复插入的历史也按次数收费，保留满足预算的最新连续后缀。分隔符和协议角色开销纳入本地保守估计。实际 Token 数仍由各服务的 tokenizer 决定；这个约束不声称 HTTP JSON 转义字节或不同提供商的 Token 数精确等于本地单位。`TestPromptBudgetRejectsInvalidUTF8BeforeJSONExpansion` 在基线把 476 的预算扩为 478（无效字节被 JSON 替换为三字节字符），现拒绝无效 UTF‑8。五协议的响应在受限体积中解码；诊断需通过类型、字段与范围校验后才能写回未变的片段。
+
+## 增量模块不变量与本轮反例（`03fba4a` / `f695ca6` 后复审）
+
+- **数据库升级备份保留（反例已修复）**：隐式不变量是 `pruneUpgradeBackups` 保留最新 5 份升级备份且不删非备份文件。旧实现按文件名字符串倒序排序（`app_v%d_%s.db`），存在反例：`app_v10_20261207...` 在字典序上小于 `app_v9_20261205...`（`'1' < '9'`），导致最新 `v10` 备份反而最先被删。现由 `parseUpgradeBackup` 解析 `(timestamp, version, name)` 并按时间优先降序裁剪，`TestPruneUpgradeBackupsRetainsMultiDigitVersionCounterexample` 与 `TestPropertyPruneUpgradeBackupsRetainsNewestFive`（60 轮随机版本 0–249 与干扰文件）验证通过。
+- **自然排序规范键与全 Unicode 数字证明**：`appendNaturalSortKey` 将数字段编码为 `0x01 || uint32-BE(sigLen) || sig || uint32-BE(leadingZeroes)`、文本段编码为 `0x02 || escape00(KeyFromString) || 0x00 0x00`（`0x00 -> 0x00 0x01` 逃逸）。该编码无前缀歧义且严格保序，因而 `bytes.Compare` 天然构成所有 UTF-8 字符串上的严格弱序。`TestDecimalDigitValueExhaustiveUnicode` 穷举全部 `1,114,112` 个 Unicode 码点验证数字识别与映射；`TestPropertyNaturalSortKeyMatchesReferenceAndStrictWeakOrder` 在 220 个样本（24,090 对与 2,000 组三元组）上验证与原逐对比较 100% 一致。
+- **嵌套文件夹树双射与旧版时间戳恢复（两个反例已修复）**：旧版 `materialFolderTree` 仅从 `parent_id == ""` 出发，遇到孤立父引用或异常环路会静默丢弃活跃文件夹；现补扫未访问连通分量，在任意有向图上保持输出与唯一活跃文件夹一一对应（`TestPropertyMaterialFolderTreeBijectionAndOrder`，250 组含环/孤立节点的随机图）。旧版 `RestoreFolder` 将 `deleted_at` 扫入 `*time.Time` 后再以 `deleted_at IS ?` 回传 SQLite，驱动格式化为 `" +0000 UTC"` 导致旧版 `"YYYY-MM-DD HH:MM:SS"` / RFC3339 时间戳失配、子目录和素材漏恢复；现统一按 `CAST(deleted_at AS TEXT) IS ?` 精确匹配（`TestRestoreFolderHandlesLegacyTimestampFormats`）。
+- **托管 FFmpeg 归档与 `media.Peaks` 边界（两个反例已修复）**：旧版 `ffmpegArchiveName` 对标准 `tar -czf ... .` 产生的 `./` 根条目返回错误，现通过共享 `normalizeArchiveEntry` 放行目录根 `.` / `./` 同时保持遍历路径拒绝（`TestFFmpegArchiveAcceptsDotSlashRootAndRejectsTraversal`、`TestPropertyFFmpegArchiveExtractionPathSafety`）。旧版 `media.Peaks` 在 `durationMs <= 0` 或 `buckets <= 0` 时产生负下标越界 panic，现前置校验并夹紧桶下标（`TestPropertyPeaksRejectsNonPositiveBoundsWithoutPanic`）。
+- **前端复盘时间映射与虚拟行高度表**：旧版 `reviewTrackMediaTime` 在 `startMs` 为 `NaN` 或负数时返回 `NaN` 或负秒数，现统一夹紧为有限非负值（`frontend/tests/rules.test.mjs`）；`useVirtualRows` 在行键集合变更时同步清理已移除键的测量高度，避免长期切目录累积陈旧条目。

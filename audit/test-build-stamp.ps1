@@ -2,8 +2,9 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '..\scripts\build-stamp.ps1')
 
 $cases = @(
-    @{ Utc = '2026-12-06T16:29:59Z'; Want = '20261207-002959-local' }
-    @{ Utc = '2026-12-07T03:04:05Z'; Want = '20261207-110405-local' }
+    @{ Utc = '2026-12-06T15:59:59Z'; Want = '20261206-local' }
+    @{ Utc = '2026-12-06T16:29:59Z'; Want = '20261207-local' }
+    @{ Utc = '2026-12-07T03:04:05Z'; Want = '20261207-local' }
 )
 
 foreach ($case in $cases) {
@@ -12,7 +13,7 @@ foreach ($case in $cases) {
     if ($actual -cne $case.Want) {
         throw "For UTC $($case.Utc), expected Beijing stamp '$($case.Want)', got '$actual'."
     }
-    if ($actual -notmatch '^\d{8}-\d{6}-local$') {
+    if ($actual -notmatch '^\d{8}-local$') {
         throw "Beijing stamp has an invalid format: $actual"
     }
 }

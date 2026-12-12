@@ -3,12 +3,87 @@ package service
 import (
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"ci-trainer/internal/model"
 	"golang.org/x/text/collate"
 	"golang.org/x/text/language"
 )
+
+func naturalMaterialNameCompare(nameCollator *collate.Collator, left, right string) int {
+	left, right = strings.TrimSpace(left), strings.TrimSpace(right)
+	for left != "" && right != "" {
+		leftDigits, leftEnd := nextNameRun(left)
+		rightDigits, rightEnd := nextNameRun(right)
+		leftRun, rightRun := left[:leftEnd], right[:rightEnd]
+		if leftDigits && rightDigits {
+			if comparison := compareNaturalNumbers(leftRun, rightRun); comparison != 0 {
+				return comparison
+			}
+		} else {
+			if leftDigits != rightDigits {
+				if leftDigits {
+					return -1
+				}
+				return 1
+			}
+			if comparison := nameCollator.CompareString(leftRun, rightRun); comparison != 0 {
+				return comparison
+			}
+		}
+		left, right = left[leftEnd:], right[rightEnd:]
+	}
+	switch {
+	case left == "" && right != "":
+		return -1
+	case left != "" && right == "":
+		return 1
+	default:
+		return 0
+	}
+}
+
+func compareNaturalNumbers(left, right string) int {
+	leftSignificant, leftZeroes := normalizeNaturalDigits(left)
+	rightSignificant, rightZeroes := normalizeNaturalDigits(right)
+	if len(leftSignificant) < len(rightSignificant) {
+		return -1
+	}
+	if len(leftSignificant) > len(rightSignificant) {
+		return 1
+	}
+	if comparison := strings.Compare(string(leftSignificant), string(rightSignificant)); comparison != 0 {
+		return comparison
+	}
+	if leftZeroes < rightZeroes {
+		return -1
+	}
+	if leftZeroes > rightZeroes {
+		return 1
+	}
+	return 0
+}
+
+func normalizeNaturalDigits(value string) ([]byte, int) {
+	digits := make([]byte, 0, utf8.RuneCountInString(value))
+	leadingZeroes := 0
+	started := false
+	for _, current := range value {
+		digit, ok := decimalDigitValue(current)
+		if !ok {
+			continue
+		}
+		if !started && digit == 0 {
+			leadingZeroes++
+			continue
+		}
+		started = true
+		digits = append(digits, byte('0'+digit))
+	}
+	return digits, leadingZeroes
+}
 
 func TestNaturalMaterialNameSort(t *testing.T) {
 	nameCollator := collate.New(language.Chinese, collate.IgnoreCase)

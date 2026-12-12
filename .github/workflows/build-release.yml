@@ -11,19 +11,19 @@ permissions:
 
 jobs:
   release-metadata:
-    name: Resolve timestamped release names
+    name: Resolve dated release names
     runs-on: ubuntu-latest
     outputs:
       stamp: ${{ steps.names.outputs.stamp }}
       tag: ${{ steps.names.outputs.tag }}
       title: ${{ steps.names.outputs.title }}
     steps:
-      - name: Resolve a unique Beijing timestamp
+      - name: Resolve Beijing date and run number
         id: names
         shell: bash
         run: |
-          printf -v run_number '%010d' "$GITHUB_RUN_NUMBER"
-          stamp="$(TZ=Asia/Shanghai date +%Y%m%d-%H%M%S)-r${run_number}"
+          build_date="$(TZ=Asia/Shanghai date +%Y%m%d)"
+          stamp="${build_date}-r${GITHUB_RUN_NUMBER}"
           if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" == v* ]]; then
             tag="$GITHUB_REF_NAME"
           else
@@ -32,7 +32,7 @@ jobs:
           {
             echo "stamp=$stamp"
             echo "tag=$tag"
-            echo "title=build $stamp"
+            echo "title=build $build_date"
           } >> "$GITHUB_OUTPUT"
 
   build-windows:

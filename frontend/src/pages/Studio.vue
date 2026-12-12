@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { AudioLines, Check, ChevronRight, Flag, FolderOpen, LoaderCircle, Mic, Pause, Play, RotateCcw, Square, Volume2, X } from 'lucide-vue-next'
+import { AudioLines, Check, ChevronRight, Flag, FolderOpen, LoaderCircle, Mic, Pause, Play, RotateCcw, Square, Trash2, Volume2, X } from 'lucide-vue-next'
 import WaveSurfer from 'wavesurfer.js'
 import Regions from 'wavesurfer.js/dist/plugins/regions.esm.js'
 import { clock, errorText, mergeSegment, services, type Segment, type Session } from '../api'
@@ -23,6 +23,8 @@ const segments = ref<Segment[]>([])
 const cues = ref<number[]>([])
 const cueTool = ref(false)
 const cueSaving = ref(false)
+const cueAnalysisLoading = ref(false)
+const cueAnalysisActive = ref(false)
 const ending = ref(false)
 const compatible = ref(false)
 const waveLoading = ref(true)
@@ -53,6 +55,9 @@ let regions: Regions | undefined
 let peaks = new Float32Array([0, 0])
 const markers = new Map<number, { region: ReturnType<Regions['addRegion']>; label: HTMLSpanElement }>()
 let markerResize: ResizeObserver | undefined
+let cueAnalysisDelay: ReturnType<typeof setTimeout> | undefined
+let cueAnalysisGeneration = 0
+let cueAnalysisPromise: Promise<void> | undefined
 let fallback = false
 let wav: Blob | undefined
 let active = true
@@ -81,6 +86,10 @@ watch(denoise, value => {
 })
 watch([editable, canEditCue, cues, segments], () => drawMarkers())
 watch(canSeek, value => wave?.setOptions({ interact: value, dragToSeek: value ? { debounceTime: 0 } : false }))
+watch(mode, (value, previous) => {
+  if (previous === 'preset' && value !== 'preset') void cancelCueAnalysis()
+  if (value === 'preset' && previous !== 'preset') void autoMarkCues()
+})
 
 function drawMarkers() {
   if (!regions || !wave?.getDuration()) return
@@ -180,6 +189,8 @@ function setupWave() {
 
 async function saveCues(points: number[]) {
   if (!canEditCue.value) return
+  await cancelCueAnalysis()
+  if (!canEditCue.value) return
   cueSaving.value = true
   try {
     const saved = await services().SegmentService.SetCuePoints(props.session.id, normalizeCuePoints(points, duration.value))
@@ -187,6 +198,53 @@ async function saveCues(points: number[]) {
   }
   catch (cause) { error.value = errorText(cause) }
   finally { cueSaving.value = false; drawMarkers() }
+}
+
+async function cancelCueAnalysis() {
+  cueAnalysisGeneration++
+  if (cueAnalysisDelay !== undefined) clearTimeout(cueAnalysisDelay)
+  cueAnalysisDelay = undefined
+  cueAnalysisLoading.value = false
+  cueAnalysisActive.value = false
+  try { await services().SegmentService.CancelAutoMarkCuePoints(props.session.id) }
+  catch {}
+}
+
+async function autoMarkCues() {
+  const generation = ++cueAnalysisGeneration
+  const sessionID = props.session.id
+  const previous = cueAnalysisPromise
+  if (previous) {
+    try { await services().SegmentService.CancelAutoMarkCuePoints(sessionID) }
+    catch {}
+    await previous
+  }
+  if (!active || generation !== cueAnalysisGeneration || mode.value !== 'preset') return
+
+  cueAnalysisActive.value = true
+  cueAnalysisDelay = setTimeout(() => {
+    if (active && generation === cueAnalysisGeneration) cueAnalysisLoading.value = true
+  }, 200)
+  const request = (async () => {
+    try {
+      const points = await services().SegmentService.AutoMarkCuePoints(sessionID)
+      if (active && generation === cueAnalysisGeneration && props.session.id === sessionID) {
+        cues.value = normalizeCuePoints(points, duration.value)
+      }
+    } catch (cause) {
+      if (active && generation === cueAnalysisGeneration && mode.value === 'preset') error.value = errorText(cause)
+    } finally {
+      if (generation === cueAnalysisGeneration) {
+        if (cueAnalysisDelay !== undefined) clearTimeout(cueAnalysisDelay)
+        cueAnalysisDelay = undefined
+        cueAnalysisLoading.value = false
+        cueAnalysisActive.value = false
+      }
+    }
+  })()
+  cueAnalysisPromise = request
+  try { await request }
+  finally { if (cueAnalysisPromise === request) cueAnalysisPromise = undefined }
 }
 
 async function addCue(ms: number) {
@@ -419,6 +477,8 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   active = false
+  void cancelCueAnalysis()
+  void services().SessionService.CancelWaveform(props.session.id).catch(() => {})
   cancelAnimationFrame(sampleFrame)
   cancelAnimationFrame(seekCommitFrame)
   themeObserver?.disconnect()
@@ -449,7 +509,7 @@ onBeforeUnmount(() => {
             <div class="flex items-center gap-2.5"><AudioLines :size="18" class="accent" /><h2 class="type-section">原声时间轴</h2></div>
             <div class="flex flex-wrap items-center gap-2">
               <div class="mode-switch" aria-label="分段模式">
-                <button v-for="item in (['blind', 'preset'] as const)" :key="item" type="button" class="mode-btn" :aria-pressed="mode === item" :disabled="!editable || cueSaving" @click="mode = item; cueTool = false">{{ item === 'blind' ? '实时盲听' : '预设打点' }}</button>
+                <button v-for="item in (['blind', 'preset'] as const)" :key="item" type="button" class="mode-btn" :aria-pressed="mode === item" :disabled="!editable || cueSaving || waveLoading" @click="mode = item; cueTool = false">{{ item === 'blind' ? '实时盲听' : '预设打点' }}</button>
               </div>
               <label class="flex items-center gap-2"><span class="sr-only">播放倍速</span><select v-model.number="speed" class="field number w-[84px] px-2 py-1.5 pr-1" aria-label="播放倍速" :disabled="locked"><option v-for="rate in [0.75, 1, 1.25, 1.5]" :key="rate" :value="rate">{{ rate.toFixed(2) }}×</option></select></label>
             </div>
@@ -460,8 +520,8 @@ onBeforeUnmount(() => {
             <div class="min-w-0">
               <div class="waveform-canvas" :class="cueTool ? 'cursor-crosshair' : ''" aria-label="原声波形" :aria-disabled="!canSeek">
                 <div ref="waveform" class="waveform min-h-[140px]"></div>
-                <p v-if="compatible || waveLoading || waveError" class="waveform-notice" :title="waveError" role="status">
-                  <LoaderCircle v-if="compatible || waveLoading" :size="14" class="animate-spin" />{{ compatible ? '正在转换为可播放格式…' : waveLoading ? '正在生成波形…' : '波形不可用，仍可使用进度条' }}
+                <p v-if="compatible || waveLoading || cueAnalysisLoading || waveError" class="waveform-notice" :title="waveError" role="status">
+                  <LoaderCircle v-if="compatible || waveLoading || cueAnalysisLoading" :size="14" class="animate-spin" />{{ compatible ? '正在转换为可播放格式…' : waveLoading ? '正在生成波形…' : cueAnalysisLoading ? '正在分析静音并生成打点…' : '波形不可用，仍可使用进度条' }}
                 </p>
               </div>
               <input type="range" class="source-range" aria-label="原声进度" :min="latestEnd" :max="duration" :value="position" :disabled="!canSeek || latestEnd >= duration" @pointerdown="scrubbing = true" @pointerup="finishSeek" @pointercancel="finishSeek" @input="seek(Number(($event.target as HTMLInputElement).value))" @change="finishSeek" @blur="finishSeek">
@@ -471,10 +531,12 @@ onBeforeUnmount(() => {
           <div v-if="mode === 'preset'" class="cue-tools">
             <button type="button" class="btn" :class="cueTool ? 'cue-tool-active' : ''" :title="cueTool ? '结束波形打点' : '启用波形打点'" :aria-pressed="cueTool" :disabled="!canEditCue" @click="cueTool = !cueTool"><Flag :size="14" />{{ cueTool ? '结束打点' : '在波形上打点' }}</button>
             <button type="button" class="btn-ghost" :disabled="!canEditCue || position <= latestEnd || position >= duration" @click="addCue(position)">在当前位置打点</button>
+            <button type="button" class="btn-ghost" aria-label="清空所有预设打点" title="清空所有预设打点" :disabled="!canEditCue || (cues.length === 0 && !cueAnalysisActive)" @click="saveCues([])"><Trash2 :size="14" />清空全部打点</button>
             <div v-for="(ms, index) in cues" :key="ms" class="cue-chip" :data-upcoming="ms > latestEnd">
               <button type="button" class="number" :disabled="!editable || ms <= latestEnd" :aria-label="`定位打点 ${index + 1}`" :title="`定位打点 ${index + 1}`" @click="seek(ms)">{{ index + 1 }} · {{ clock(ms, true) }}</button>
               <button type="button" class="cue-remove" :aria-label="`删除打点 ${index + 1}`" :title="`删除打点 ${index + 1}`" :disabled="!canEditCue || ms <= latestEnd" @click="saveCues(cues.filter(point => point !== ms))"><X :size="12" /></button>
             </div>
+            <p v-if="!cues.length && !cueAnalysisActive" class="quiet w-full type-caption">尚无打点；进入预设打点时会自动检测静音片段，也可手动添加。</p>
             <p v-if="cueTool" class="quiet w-full type-caption">点击波形添加，拖动虚线调整位置。</p>
           </div>
         </section>

@@ -62,7 +62,7 @@ CREATE TABLE IF NOT EXISTS prompt_templates (
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );`
 
-const schemaVersion = 7
+const schemaVersion = 8
 
 func Open(ctx context.Context, path string) (*sql.DB, error) {
 	abs, err := filepath.Abs(path)
@@ -167,6 +167,20 @@ CREATE INDEX IF NOT EXISTS idx_material_folders_parent_order
 ON material_folders(parent_id, is_deleted, name COLLATE NOCASE, id);
 PRAGMA user_version=7;`); err != nil {
 			return fmt.Errorf("升级素材文件夹排序: %w", err)
+		}
+	}
+	if version < 8 {
+		columns, err := tableColumns(ctx, tx, "materials")
+		if err != nil {
+			return fmt.Errorf("读取素材表结构: %w", err)
+		}
+		if !columns["auto_marked"] {
+			if _, err := tx.ExecContext(ctx, `ALTER TABLE materials ADD COLUMN auto_marked BOOLEAN NOT NULL DEFAULT 0`); err != nil {
+				return fmt.Errorf("升级素材自动打点状态: %w", err)
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `PRAGMA user_version=8`); err != nil {
+			return fmt.Errorf("记录素材自动打点版本: %w", err)
 		}
 	}
 	return tx.Commit()

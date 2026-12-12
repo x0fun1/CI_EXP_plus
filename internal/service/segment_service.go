@@ -118,7 +118,7 @@ func (s *SegmentService) SetCuePoints(sessionID string, times []int64) ([]int64,
 		return nil, err
 	}
 	if session.MaterialID != "" {
-		if _, err := tx.ExecContext(ctx, `UPDATE materials SET cue_points_json=? WHERE id=?`, preset, session.MaterialID); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE materials SET cue_points_json=?,auto_marked=1 WHERE id=?`, preset, session.MaterialID); err != nil {
 			return nil, err
 		}
 	}

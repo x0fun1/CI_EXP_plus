@@ -199,3 +199,12 @@ property('review scrubbing clamps to a track and maps relative time only inside 
   assert.ok(reviewTrackMediaTime(requested, start, start + length) >= start / 1000)
   assert.ok(reviewTrackMediaTime(requested, start, start + length) <= (start + length) / 1000)
 })
+
+property('review media time stays finite and non-negative on degenerate or non-finite bounds', 20261214, fc.record({
+  requested: fc.oneof(fc.double(), fc.constant(NaN), fc.constant(Infinity), fc.constant(-Infinity)),
+  start: fc.oneof(fc.double({ min: -1e6, max: 1e6 }), fc.constant(NaN), fc.constant(Infinity), fc.constant(-Infinity)),
+  end: fc.oneof(fc.double({ min: -1e6, max: 1e6 }), fc.constant(NaN), fc.constant(Infinity), fc.constant(-Infinity)),
+}), ({ requested, start, end }) => {
+  const mediaTime = reviewTrackMediaTime(requested, start, end)
+  assert.ok(Number.isFinite(mediaTime) && mediaTime >= 0)
+})

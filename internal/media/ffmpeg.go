@@ -150,6 +150,9 @@ func seconds(ms int64) string {
 // Peaks streams downsampled PCM into fixed-size buckets so large inputs never have
 // to be decoded into memory by the desktop webview or the Go process.
 func Peaks(ctx context.Context, input string, durationMs int64, buckets int) ([]float32, error) {
+	if durationMs <= 0 || buckets <= 0 {
+		return nil, errors.New("波形参数无效")
+	}
 	binary, err := Tool("ffmpeg")
 	if err != nil {
 		return nil, err
@@ -175,7 +178,7 @@ func Peaks(ctx context.Context, input string, durationMs int64, buckets int) ([]
 	for {
 		n, err := io.ReadFull(pipe, buffer)
 		for i := 0; i+1 < n; i += 2 {
-			bucket := min(buckets-1, int(float64(index)*float64(buckets)/samples)) * 2
+			bucket := max(0, min(buckets-1, int(float64(index)*float64(buckets)/samples))) * 2
 			value := float32(int16(uint16(buffer[i])|uint16(buffer[i+1])<<8)) / 32768
 			out[bucket] = max(out[bucket], value)
 			out[bucket+1] = min(out[bucket+1], value)

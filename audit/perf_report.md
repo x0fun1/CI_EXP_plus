@@ -58,3 +58,16 @@ SQLite 保留 WAL、`synchronous=NORMAL`、8 个连接以及段落的 `(session_
 ## 复测
 
 在基线提交 `c909b2b` 与最终源码运行 [基线命令](baseline.md#go-基准)，再用 `benchstat before.txt after.txt`；三到五个样本不足以给出 95% 置信区间。用 `-bench '^BenchmarkAuditGetStorageInfoCold$'` 单独测每次清空服务缓存的大小读取。模型基准需指向已安装的模型目录。性能分析可用 `go test -cpuprofile cpu.pprof -memprofile heap.pprof -blockprofile block.pprof -trace trace.out`，并按同一子基准过滤，再用 `go tool pprof` 或 `go tool trace -pprof=syscall trace.out` 检查；本轮关键栈如上。前端复测与追踪步骤见 [UI 基线](ui_baseline.md)。
+
+## 嵌套素材库自然排序与文件夹树（本轮补充）
+
+使用 `go test ./internal/service -run '^$' -bench '^BenchmarkMaterial' -benchmem -count=5` 与 `benchstat` 比较（`p=0.008, n=5`，单次调用内去重重复文本段排序键、调用结束清空，不跨调用缓存）：
+
+| 路径 | 前 → 后，中位耗时 | 耗时倍数 | 前 → 后 B/op | 前 → 后分配次数 |
+|---|---:|---:|---:|---:|
+| 自然排序 1,000 条中英数字素材 | 9.616 → 0.577 ms | 16.7×（−94.00%） | 3,447 KiB → 2.87 KiB（−99.92%） | 51,895 → 20（−99.96%） |
+| 自然排序 5,000 条中英数字素材 | 61.455 → 3.749 ms | 16.4×（−93.90%） | 24,719 KiB → 15.22 KiB（−99.94%） | 382,287 → 20（−99.99%） |
+| 嵌套文件夹树 200 节点 | 192.8 → 164.3 µs | 1.17×（−14.79%） | 380.1 KiB → 36.8 KiB（−90.33%） | 1,099 → 21（−98.09%） |
+| 嵌套文件夹树 1,000 节点 | 1,285.6 → 910.9 µs | 1.41×（−29.14%） | 2,006.5 KiB → 214.9 KiB（−89.29%） | 6,473 → 23（−99.64%） |
+
+在 `pprof -alloc_objects` 中，原实现对每对比较重复构建数字切片和中文 UCA 权重，导致 5,000 条排序产生 382,287 次分配；改用 `sync.Pool` 排序器、单次扁平 arena 规范键、单次调用内文本段键去重与原地置换后，内存字节与分配次数下降三个数量级以上，中位耗时缩短至约 1/16。排序未达 100× 耗时倍数，主要剩余开销来自每次冷排序对唯一文本段的中文 UCA 权重计算与 `bytes.Compare` 排序。

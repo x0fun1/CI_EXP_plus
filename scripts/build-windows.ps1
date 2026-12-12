@@ -15,8 +15,8 @@ if ($release -and ([string]::IsNullOrWhiteSpace($ReleaseDirectory) -or $ModelDir
 if ($release -and !$BuildStamp) {
     $BuildStamp = New-BeijingBuildStamp
 }
-if ($release -and $BuildStamp -notmatch '^\d{8}-\d{6}-(r\d+|local)$') {
-    throw 'BuildStamp must be YYYYMMDD-HHMMSS-rN or YYYYMMDD-HHMMSS-local.'
+if ($release -and $BuildStamp -notmatch '^\d{8}-(r\d+|local)$') {
+    throw 'BuildStamp must be YYYYMMDD-rN or YYYYMMDD-local.'
 }
 $previousEnvironment = @{}
 foreach ($name in @('Path', 'CGO_ENABLED', 'CI_TRAINER_NSIS_RUNTIME_DIR', 'CI_TRAINER_NSIS_INSTALLER')) {

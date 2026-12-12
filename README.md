@@ -9,7 +9,7 @@
 Windows 需要 WebView2。应用优先使用「设置 → 运行依赖」下载到 `data/bin/` 的 FFmpeg 和 FFprobe，也可回退到系统 `PATH`。首次导入或导出时若尚未就绪，可从提示按钮直接前往下载。便携 ZIP 解压后保留其中的程序和运行库；使用 macOS DMG 时，将 `.app` 复制到自己的可写目录（例如 `~/Applications`），不要直接从磁盘映像启动。macOS 的 CI 构建使用临时签名，未提交 Apple 公证。
 
 1. 在「素材库」导入音视频，再从素材卡片点击「开始练习」。也可以在工作台拖入音视频，直接开始练习。新导入的文件会复制到当前素材库。
-2. 在练习室选择「实时盲听」或「预设打点」。预设模式下打开「在波形上打点」，点击添加，拖动虚线调整，或用下方的按钮删除。播放时按 **Space** 暂停原文并开始口译。播放到预设打点或原声末尾也会自动开始录音。
+2. 在练习室选择「实时盲听」或「预设打点」。首次进入预设打点时会在后台分析静音并自动保存落点；已有打点或曾清空的素材不会被自动结果覆盖。可在波形上点击添加、拖动虚线调整，或一键清空全部预设打点。播放时按 **Space** 暂停原文并开始口译；播放到预设打点或原声末尾也会自动开始录音。
 3. 按 **Enter** 保存译文录音，自动接着播放下一段。工作台可以续练已经保存的场次。点击「结束练习并进入复盘」后，软件先按「原文 1 → 译文 1 → 原文 2 → 译文 2」的顺序生成融合 WAV，再用当前本地模型识别。
 4. 在复盘页点击任一段的原文或译文回听。已完成的场次可点击「重新练习」，带着素材保存的预设打点进入新场次。在设置中填写诊断模型后，可以用默认模板或自定义模板诊断本段或全文。复盘页可导出融合 WAV、完整译文 MP3 或 WAV，以及 Markdown。
 
@@ -54,12 +54,12 @@ $env:Path = "$(go env GOPATH)\bin;$env:Path"
 
 在 macOS 上安装 Xcode Command Line Tools、Go、Node.js 和 Wails CLI 后，可运行 `bash scripts/build-macos.sh build/release`，生成通用架构的 `.app`、便携 ZIP 和带 Applications 快捷方式的 DMG。首次录音时需要允许麦克风访问。
 
-在 [Actions → Build desktop packages](https://github.com/x0fun1/CI_EXP_plus/actions/workflows/build-release.yml) 手动运行，或推送到 `main`，工作流会在 Windows 和 macOS 构建都成功后自动发布 GitHub Release。标签触发仍兼容人工推送的 `v*` 版本标签。自动构建使用北京时间时间戳命名，Tag 类似 `build-20261206-233045-r0000000005`，四个产物使用相同时间戳：
+在 [Actions → Build desktop packages](https://github.com/x0fun1/CI_EXP_plus/actions/workflows/build-release.yml) 手动运行，或推送到 `main`，工作流会在 Windows 和 macOS 构建都成功后自动发布 GitHub Release。标签触发仍兼容人工推送的 `v*` 版本标签。自动构建的 Release 名称使用北京日期（例如 `build 20261207`），Tag 与四个产物保留北京日期和 Actions 运行编号（Tag 类似 `build-20261207-r8`）：
 
-- `CI_EXP_plus-<时间戳>-windows-amd64-portable.zip`
-- `CI_EXP_plus-<时间戳>-windows-amd64-installer.exe`
-- `CI_EXP_plus-<时间戳>-macos-universal-portable.zip`
-- `CI_EXP_plus-<时间戳>-macos-universal-installer.dmg`
+- `CI_EXP_plus-<日期-运行编号>-windows-amd64-portable.zip`
+- `CI_EXP_plus-<日期-运行编号>-windows-amd64-installer.exe`
+- `CI_EXP_plus-<日期-运行编号>-macos-universal-portable.zip`
+- `CI_EXP_plus-<日期-运行编号>-macos-universal-installer.dmg`
 
 这四个发行包不含模型权重或 FFmpeg 可执行文件；FFmpeg 与 FFprobe 可在设置中校验或一键下载到本地数据目录。
 

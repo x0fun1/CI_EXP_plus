@@ -180,6 +180,7 @@ interface Services {
     DeleteSession(id: string): Promise<void>
     FinishSession(id: string): Promise<Session>
     Waveform(id: string): Promise<number[]>
+    CancelWaveform(id: string): Promise<void>
     SourceURL(id: string): Promise<string>
     CompatibleSource(id: string): Promise<string>
   }
@@ -217,6 +218,8 @@ interface Services {
     ListSegments(sessionID: string): Promise<Segment[]>
     GetCuePoints(sessionID: string): Promise<number[]>
     SetCuePoints(sessionID: string, times: number[]): Promise<number[]>
+    AutoMarkCuePoints(sessionID: string): Promise<number[]>
+    CancelAutoMarkCuePoints(sessionID: string): Promise<void>
     SaveRecording(sessionID: string, start: number, end: number, wav: string): Promise<Segment>
     RecordingURL(id: string): Promise<string>
   }

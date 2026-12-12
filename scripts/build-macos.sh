@@ -9,9 +9,9 @@ if [[ $(uname -s) != Darwin ]]; then
 fi
 
 release_dir=${1:-build/release}
-build_stamp=${2:-"$(TZ=Asia/Shanghai date +%Y%m%d-%H%M%S)-local"}
-[[ "$build_stamp" =~ ^[0-9]{8}-[0-9]{6}-(r[0-9]+|local)$ ]] || {
-  printf 'Build stamp must be YYYYMMDD-HHMMSS-rN or YYYYMMDD-HHMMSS-local.\n' >&2
+build_stamp=${2:-"$(TZ=Asia/Shanghai date +%Y%m%d)-local"}
+[[ "$build_stamp" =~ ^[0-9]{8}-(r[0-9]+|local)$ ]] || {
+  printf 'Build stamp must be YYYYMMDD-rN or YYYYMMDD-local.\n' >&2
   exit 1
 }
 mkdir -p "$release_dir"

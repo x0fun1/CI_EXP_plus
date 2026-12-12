@@ -27,5 +27,7 @@ export function reviewTrackPosition(positionMs: number, startMs: number, endMs: 
 }
 
 export function reviewTrackMediaTime(positionMs: number, startMs: number, endMs: number): number {
-  return (startMs + reviewTrackPosition(positionMs, startMs, endMs)) / 1000
+  const safeStart = Number.isFinite(startMs) ? Math.max(0, startMs) : 0
+  const safeEnd = Number.isFinite(endMs) ? Math.max(safeStart, endMs) : safeStart
+  return (safeStart + reviewTrackPosition(positionMs, safeStart, safeEnd)) / 1000
 }

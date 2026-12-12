@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"ci-trainer/internal/db"
@@ -22,12 +23,19 @@ const mediaPatterns = "*.mp3;*.wav;*.m4a;*.flac;*.mp4;*.mkv;*.webm;*.mov;*.ogg;*
 var errOriginalMaterialDeleted = errors.New("原素材已被彻底删除，无法重新练习")
 
 type SessionService struct {
-	w        *Workspace
-	previews chan struct{}
+	w         *Workspace
+	previews  chan struct{}
+	waveMu    sync.Mutex
+	waveforms map[string]*waveformTask
 }
 
 func NewSessionService(w *Workspace) *SessionService {
-	return &SessionService{w: w, previews: make(chan struct{}, 1)}
+	return &SessionService{w: w, previews: make(chan struct{}, 1), waveforms: make(map[string]*waveformTask)}
+}
+
+type waveformTask struct {
+	cancel context.CancelFunc
+	done   chan struct{}
 }
 
 func (s *SessionService) PickMedia() (string, error) {
@@ -232,19 +240,56 @@ func (s *SessionService) DeleteSession(id string) error {
 }
 
 func (s *SessionService) Waveform(id string) ([]float32, error) {
-	session, err := db.Session(s.w.ctx, s.w.db, id)
+	ctx, cancel := context.WithTimeout(s.w.ctx, 15*time.Minute)
+	task := &waveformTask{cancel: cancel, done: make(chan struct{})}
+	s.waveMu.Lock()
+	previous := s.waveforms[id]
+	s.waveforms[id] = task
+	s.waveMu.Unlock()
+	if previous != nil {
+		previous.cancel()
+	}
+	defer func() {
+		cancel()
+		s.waveMu.Lock()
+		if s.waveforms[id] == task {
+			delete(s.waveforms, id)
+		}
+		close(task.done)
+		s.waveMu.Unlock()
+	}()
+	session, err := db.Session(ctx, s.w.db, id)
 	if err != nil {
 		return nil, missing(err, "练习")
 	}
-	ctx, cancel := context.WithTimeout(s.w.ctx, 15*time.Minute)
-	defer cancel()
-	s.w.libraryRead.RLock()
+	if err := s.w.lockLibraryRead(ctx); err != nil {
+		return nil, err
+	}
 	defer s.w.libraryRead.RUnlock()
 	path, err := s.w.checkedSessionSource(session)
 	if err != nil {
 		return nil, fmt.Errorf("无法读取原声文件: %w", err)
 	}
+	if session.MaterialID != "" {
+		energy, err := cachedMaterialEnergy(ctx, s.w.root, session.MaterialID, path, session.DurationMs, s.w.report)
+		if err != nil {
+			return nil, err
+		}
+		return media.EnergyPeaks(energy, session.DurationMs, 4000)
+	}
 	return media.Peaks(ctx, path, session.DurationMs, 4000)
+}
+
+func (s *SessionService) CancelWaveform(id string) {
+	s.waveMu.Lock()
+	task := s.waveforms[id]
+	if task != nil {
+		task.cancel()
+	}
+	s.waveMu.Unlock()
+	if task != nil {
+		<-task.done
+	}
 }
 
 func (s *SessionService) CompatibleSource(id string) (string, error) {

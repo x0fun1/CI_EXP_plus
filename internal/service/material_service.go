@@ -28,6 +28,11 @@ const folderSelect = `SELECT f.id,f.name,COALESCE(f.is_deleted,0),f.deleted_at,f
 	COUNT(m.id),COALESCE(SUM(m.size_bytes),0),COALESCE(f.parent_id,'') FROM material_folders f LEFT JOIN materials m
 	ON m.folder_id=f.id AND COALESCE(m.is_deleted,0)=COALESCE(f.is_deleted,0)`
 
+const folderSubtreeCTE = `WITH RECURSIVE folder_tree(id) AS (
+	SELECT id FROM material_folders WHERE id=?
+	UNION SELECT f.id FROM material_folders f JOIN folder_tree t ON f.parent_id=t.id
+)`
+
 // The SQLite driver writes Go's UTC time representation by default. SQLite's
 // date functions accept the same timestamp once its zone suffix is ISO 8601.
 func materialDeletedDay(column string) string {
@@ -321,15 +326,11 @@ func (s *MaterialService) SoftDeleteFolder(id string) error {
 		if err := changed(result, err, "可用文件夹"); err != nil {
 			return err
 		}
-		const descendants = `WITH RECURSIVE folder_tree(id) AS (
-			SELECT id FROM material_folders WHERE id=?
-		UNION SELECT f.id FROM material_folders f JOIN folder_tree t ON f.parent_id=t.id
-		)`
-		if _, err := tx.ExecContext(ctx, descendants+` UPDATE material_folders SET is_deleted=1,deleted_at=?
+		if _, err := tx.ExecContext(ctx, folderSubtreeCTE+` UPDATE material_folders SET is_deleted=1,deleted_at=?
 			WHERE id IN (SELECT id FROM folder_tree) AND COALESCE(is_deleted,0)=0`, id, at); err != nil {
 			return err
 		}
-		_, err = tx.ExecContext(ctx, descendants+` UPDATE materials SET is_deleted=1,deleted_at=?,deleted_with_folder=1
+		_, err = tx.ExecContext(ctx, folderSubtreeCTE+` UPDATE materials SET is_deleted=1,deleted_at=?,deleted_with_folder=1
 			WHERE folder_id IN (SELECT id FROM folder_tree) AND COALESCE(is_deleted,0)=0`, id, at)
 		return err
 	})
@@ -387,9 +388,9 @@ func (s *MaterialService) RestoreFolder(id string) error {
 		return errors.New("文件夹编号无效")
 	}
 	return s.mutate(func(ctx context.Context, tx *sql.Tx) error {
-		var deletedAt *time.Time
+		var deletedAtRaw sql.NullString
 		var parentID string
-		if err := tx.QueryRowContext(ctx, `SELECT deleted_at,COALESCE(parent_id,'') FROM material_folders WHERE id=? AND is_deleted=1`, id).Scan(&deletedAt, &parentID); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT CAST(deleted_at AS TEXT),COALESCE(parent_id,'') FROM material_folders WHERE id=? AND is_deleted=1`, id).Scan(&deletedAtRaw, &parentID); err != nil {
 			return missing(err, "回收站中的文件夹")
 		}
 		if parentID != "" {
@@ -401,16 +402,16 @@ func (s *MaterialService) RestoreFolder(id string) error {
 		if err := changed(result, err, "回收站中的文件夹"); err != nil {
 			return err
 		}
-		const descendants = `WITH RECURSIVE folder_tree(id) AS (
-			SELECT id FROM material_folders WHERE id=?
-		UNION SELECT f.id FROM material_folders f JOIN folder_tree t ON f.parent_id=t.id
-		)`
-		if _, err := tx.ExecContext(ctx, descendants+` UPDATE material_folders SET is_deleted=0,deleted_at=NULL
-			WHERE id IN (SELECT id FROM folder_tree) AND is_deleted=1 AND deleted_at IS ?`, id, deletedAt); err != nil {
+		var deletedAtArg any
+		if deletedAtRaw.Valid {
+			deletedAtArg = deletedAtRaw.String
+		}
+		if _, err := tx.ExecContext(ctx, folderSubtreeCTE+` UPDATE material_folders SET is_deleted=0,deleted_at=NULL
+			WHERE id IN (SELECT id FROM folder_tree) AND is_deleted=1 AND CAST(deleted_at AS TEXT) IS ?`, id, deletedAtArg); err != nil {
 			return err
 		}
-		_, err = tx.ExecContext(ctx, descendants+` UPDATE materials SET is_deleted=0,deleted_at=NULL,deleted_with_folder=0
-			WHERE folder_id IN (SELECT id FROM folder_tree) AND is_deleted=1 AND deleted_with_folder=1 AND deleted_at IS ?`, id, deletedAt)
+		_, err = tx.ExecContext(ctx, folderSubtreeCTE+` UPDATE materials SET is_deleted=0,deleted_at=NULL,deleted_with_folder=0
+			WHERE folder_id IN (SELECT id FROM folder_tree) AND is_deleted=1 AND deleted_with_folder=1 AND CAST(deleted_at AS TEXT) IS ?`, id, deletedAtArg)
 		return err
 	})
 }

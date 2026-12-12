@@ -62,7 +62,7 @@ PRAGMA user_version=6;`); err != nil {
 	}
 	var snapshot string
 	for _, entry := range backups {
-		if isUpgradeBackup(entry.Name()) && filepath.Ext(entry.Name()) == ".db" {
+		if _, _, ok := parseUpgradeBackup(entry.Name()); ok && filepath.Ext(entry.Name()) == ".db" {
 			snapshot = filepath.Join(backupDir, entry.Name())
 		}
 	}

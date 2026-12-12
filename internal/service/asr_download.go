@@ -3,18 +3,13 @@ package service
 import (
 	"archive/tar"
 	"archive/zip"
-	"bytes"
 	"ci-trainer/internal/fileio"
 	"compress/bzip2"
 	"compress/gzip"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
-	"net/http"
 	"os"
 	"path"
 	"path/filepath"
@@ -92,53 +87,24 @@ func (m *ASRModelManager) downloadPackage(ctx context.Context, pkg asrPackage, m
 }
 
 func (m *ASRModelManager) downloadASRArtifact(ctx context.Context, file asrDownloadFile, mirror bool, files *os.Root, temporary string, meter *asrDownloadMeter) error {
-	checksum, err := hex.DecodeString(file.SHA256)
-	if err != nil || len(checksum) != sha256.Size {
-		return errors.New("模型下载缺少有效的 SHA-256 校验值")
-	}
-	if file.Size < 0 || file.Size > maxASRArtifactBytes {
-		return errors.New("模型下载大小无效")
-	}
 	address := file.DefaultURL
 	if mirror && file.MirrorURL != "" {
 		address = file.MirrorURL
-	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
-	if err != nil {
-		return err
-	}
-	request.Header.Set("Accept-Encoding", "identity")
-	response, err := m.client.Do(request)
-	if err != nil {
-		return err
-	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		return fmt.Errorf("下载源返回 HTTP %d", response.StatusCode)
-	}
-	if response.ContentLength > maxASRArtifactBytes || (file.Size > 0 && response.ContentLength >= 0 && response.ContentLength != file.Size) {
-		return errors.New("下载源报告的文件大小与模型清单不符")
 	}
 	f, err := files.OpenFile(temporary, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
 	}
-	var limit int64 = maxASRArtifactBytes
-	if file.Size > 0 {
-		limit = file.Size
-	}
-	digest := sha256.New()
-	reader := fileio.Reader{Context: ctx, Source: io.LimitReader(response.Body, limit+1), OnRead: meter.count}
-	count, err := io.Copy(io.MultiWriter(f, digest), reader)
+	_, err = downloadVerifiedFile(ctx, m.client, verifiedDownloadSpec{
+		URL:          address,
+		ExpectedSize: file.Size,
+		MaxBytes:     maxASRArtifactBytes,
+		SHA256Hex:    file.SHA256,
+		OnRead:       meter.count,
+		Label:        "模型文件",
+	}, f)
 	if err == nil {
-		switch {
-		case count == 0 || count > limit || (file.Size > 0 && count != file.Size):
-			err = errors.New("实际文件大小与模型清单不符")
-		case !bytes.Equal(digest.Sum(nil), checksum):
-			err = errors.New("模型文件完整性校验失败，请重试或切换下载源")
-		default:
-			err = f.Sync()
-		}
+		err = f.Sync()
 	}
 	return errors.Join(err, f.Close())
 }
@@ -202,36 +168,15 @@ func installASRArtifact(ctx context.Context, files *os.Root, temporary string, f
 }
 
 func asrLocalPath(name string) (string, error) {
-	if !fs.ValidPath(name) || name == "." || strings.ContainsAny(name, "\\:\x00") {
-		return "", fmt.Errorf("不安全的模型文件路径: %q", name)
-	}
-	for part := range strings.SplitSeq(name, "/") {
-		if strings.TrimRight(part, " .") != part {
-			return "", fmt.Errorf("不安全的模型文件路径: %q", name)
-		}
-	}
-	local := filepath.FromSlash(name)
-	if !filepath.IsLocal(local) {
-		return "", fmt.Errorf("不安全的模型文件路径: %q", name)
-	}
-	return local, nil
+	return validateArchiveRelPath(name)
 }
 
 func asrArchiveTarget(raw string, directory bool, file asrDownloadFile) (string, error) {
-	name := strings.TrimPrefix(raw, "./")
-	if directory {
-		name = strings.TrimSuffix(name, "/")
-		if name == "." || name == "" {
-			if raw == "." || raw == "./" {
-				return "", nil
-			}
-			return "", fmt.Errorf("不安全的模型压缩路径: %q", raw)
-		}
-	}
-	if _, err := asrLocalPath(name); err != nil {
+	name, err := normalizeArchiveEntry(raw, directory)
+	if err != nil {
 		return "", err
 	}
-	if directory {
+	if directory || name == "" {
 		return "", nil
 	}
 	if len(file.Contents) == 0 {
@@ -376,24 +321,9 @@ func extractASRZip(ctx context.Context, files *os.Root, archive *os.File, file a
 }
 
 func copyASRFile(ctx context.Context, root *os.Root, name string, input io.Reader, size int64, sourceMode os.FileMode) error {
-	if err := root.MkdirAll(filepath.Dir(name), 0700); err != nil {
-		return err
-	}
 	mode := os.FileMode(0600)
 	if sourceMode&0100 != 0 {
 		mode = 0700
 	}
-	output, err := root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
-	if err != nil {
-		return err
-	}
-	reader := fileio.Reader{Context: ctx, Source: io.LimitReader(input, size+1)}
-	n, err := io.Copy(output, reader)
-	if err == nil && n != size {
-		err = fmt.Errorf("模型文件 %s 解压大小与清单不符", name)
-	}
-	if err == nil {
-		err = output.Sync()
-	}
-	return errors.Join(err, output.Close())
+	return writeExtractedFile(ctx, root, name, input, size, maxASRArtifactBytes, mode)
 }

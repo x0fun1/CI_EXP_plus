@@ -26,6 +26,11 @@ export function useVirtualRows(host: Ref<HTMLElement | undefined>, keys: () => r
       indices.set(key, index)
       offsets.push(offsets[index] + (heights.get(key) ?? options.size) + gap)
     }
+    if (heights.size > indices.size) {
+      for (const key of heights.keys()) {
+        if (!indices.has(key)) heights.delete(key)
+      }
+    }
     return { ids, indices, offsets }
   })
 

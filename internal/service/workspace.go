@@ -35,6 +35,10 @@ type Workspace struct {
 
 	startup      sync.Mutex
 	trashCleanup sync.WaitGroup
+	cueMu        sync.Mutex
+	cueTasks     map[string]*cueAnalysisTask
+	cueAnalysis  sync.WaitGroup
+	cueClosing   bool
 	models       *ASRModelManager
 	review       *ReviewService
 	runtimeDeps  *RuntimeDependencyService
@@ -86,7 +90,7 @@ func openWorkspacePaths(paths *config.Paths, legacyRoot string) (*Workspace, err
 		cancel()
 		return nil, fmt.Errorf("无法打开便携数据库 %s: %w", paths.DataDir, err)
 	}
-	w := &Workspace{root: paths.DataDir, paths: paths, db: conn, ctx: ctx, cancel: cancel}
+	w := &Workspace{root: paths.DataDir, paths: paths, db: conn, ctx: ctx, cancel: cancel, cueTasks: make(map[string]*cueAnalysisTask)}
 	media.SetManagedToolDirectory(filepath.Join(paths.DataDir, "bin"))
 	if err := w.normalizeStoredPaths(ctx, legacyRoot); err != nil {
 		cancel()
@@ -104,6 +108,28 @@ func (w *Workspace) Reviews() *ReviewService                        { return w.r
 func (w *Workspace) RuntimeDependencies() *RuntimeDependencyService { return w.runtimeDeps }
 func (w *Workspace) DataDir() string                                { return w.paths.DataDir }
 func (w *Workspace) IsLibraryMigrating() bool                       { return w.libraryMigrating.Load() }
+
+func (w *Workspace) lockLibraryRead(ctx context.Context) error {
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if w.libraryRead.TryRLock() {
+			if err := ctx.Err(); err != nil {
+				w.libraryRead.RUnlock()
+				return err
+			}
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
 
 func (w *Workspace) ResolveMaterialAbsPath(storedPath string) (string, error) {
 	local, err := filepath.Localize(storedPath)
@@ -163,6 +189,13 @@ func (w *Workspace) cleanExpiredTrash(materials *MaterialService) {
 
 func (w *Workspace) Close() {
 	w.cancel()
+	w.cueMu.Lock()
+	w.cueClosing = true
+	for _, task := range w.cueTasks {
+		task.cancel()
+	}
+	w.cueMu.Unlock()
+	w.cueAnalysis.Wait()
 	// Startup may still be cleaning the trash or registering its ticker.
 	w.startup.Lock()
 	defer w.startup.Unlock()

@@ -57,11 +57,11 @@ INSERT INTO materials (id,name,stored_path,media_type) VALUES ('material','Audio
 		t.Fatal(err)
 	}
 	var folderID string
-	var deleted, withFolder bool
+	var deleted, withFolder, autoMarked bool
 	var deletedAt *time.Time
-	if err := conn.QueryRow(`SELECT folder_id,is_deleted,deleted_at,deleted_with_folder FROM materials WHERE id='material'`).
-		Scan(&folderID, &deleted, &deletedAt, &withFolder); err != nil || folderID != "" || deleted || deletedAt != nil || withFolder {
-		t.Fatalf("material defaults: folder = %q, deleted = %v, deleted at = %v, with folder = %v, err = %v", folderID, deleted, deletedAt, withFolder, err)
+	if err := conn.QueryRow(`SELECT folder_id,is_deleted,deleted_at,deleted_with_folder,auto_marked FROM materials WHERE id='material'`).
+		Scan(&folderID, &deleted, &deletedAt, &withFolder, &autoMarked); err != nil || folderID != "" || deleted || deletedAt != nil || withFolder || autoMarked {
+		t.Fatalf("material defaults: folder = %q, deleted = %v, deleted at = %v, with folder = %v, auto marked = %v, err = %v", folderID, deleted, deletedAt, withFolder, autoMarked, err)
 	}
 }
 

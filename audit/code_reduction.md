@@ -18,3 +18,12 @@
 未达到约 50% 的净减目标。阶段 1、2 的安全检查与兼容能力增加了生产代码；阶段 3 从修复后的代码净减 30 个非空行，未删测试或已调用的功能。
 
 阶段 4 完成后的统计为 Go 生产 8,239 行、TypeScript + Vue 2,852 行，合计 11,091 个非空行，比原始基线多 1,160 行（11.7%）；Go 测试为 4,610 行。音频复用、素材元数据缓存与虚拟滚动的取舍和验证见 [性能报告](perf_report.md)。发布口径的本地 Wails 构建生成 17,294,336 字节的 Windows 程序，以及便携 ZIP 和 NSIS 安装器；`-skipbindings` 由真实 WebView2 的存储、历史和模型调用补验。
+
+## `03fba4a` / `f695ca6` 后本轮复审与清理
+
+在合并嵌套素材库、托管 FFmpeg 下载、版本化备份与 HIG UI 改版后，本轮审计前生产非空行为 Go 9,468、TypeScript 687、Vue 3,178，合计 13,333 行（Go 测试 5,615 行）。
+
+- 将 `asr_download.go` 与 `runtime_dependency.go` 重复的 HTTP 校验下载、SHA-256/长度校验、`os.Root` 原子解压和压缩包路径校验合并到 `internal/service/download_transfer.go`（`asr_download.go` 净减 70 行，`runtime_dependency.go` 净减 45 行，共享模块 124 行）。
+- 将 `material_service.go` / `material_files.go` 中重复的递归子树 CTE 与活跃子项解绑 SQL 收敛为 `folderSubtreeCTE` 和 `detachActiveBelowFolders`。
+- 将已无生产调用的原两两自然比较函数（`naturalMaterialNameCompare`、`compareNaturalNumbers`、`normalizeNaturalDigits`）迁出 `material_sort.go` 仅作测试对照基准，`deadcode ./...` 和 `staticcheck ./...` 均保持零告警。
+- 本轮收尾后的精确统计为 Go 生产 9,683 行（62 文件）、TypeScript 694 行（8 文件）、Vue 3,178 行（13 文件），生产非空行合计 **13,555 行**（较复审前净增 222 行）；Go 测试 6,406 行（35 文件，净增 791 行）。净增来自反例修复与规范键排序引擎，**未达到删减 50% 代码量的目标**——在保留全套桌面功能（SQLite 迁移备份、双本地 ASR 引擎、五协议 LLM、FFmpeg 融合、嵌套素材库与回收站、五页 HIG 界面）与安全校验的前提下，无法在不删减功能或弱化安全边界的情况下削减一半源码。

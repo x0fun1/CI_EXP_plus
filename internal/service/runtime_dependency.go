@@ -14,7 +14,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"net/http"
 	"os"
 	"path"
@@ -391,55 +390,33 @@ func (s *RuntimeDependencyService) downloadArchive(ctx context.Context, asset ff
 }
 
 func downloadFFmpegArchive(ctx context.Context, client *http.Client, address string, asset ffmpegReleaseAsset, destination *os.File, update func(model.RuntimeDependencyProgress)) error {
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
-	if err != nil {
-		return err
-	}
-	request.Header.Set("Accept-Encoding", "identity")
-	request.Header.Set("User-Agent", "CI-EXP-plus-runtime-dependency")
-	response, err := client.Do(request)
-	if err != nil {
-		return err
-	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		return fmt.Errorf("FFmpeg 下载源返回 HTTP %d", response.StatusCode)
-	}
-	if response.ContentLength > maxFFmpegArchiveBytes || (response.ContentLength >= 0 && response.ContentLength != asset.Size) {
-		return errors.New("FFmpeg 发布包大小与固定清单不符")
-	}
-	digest := sha256.New()
 	lastUpdate, lastBytes := time.Now(), int64(0)
 	progress := model.RuntimeDependencyProgress{Phase: "downloading", TotalBytes: asset.Size}
-	reader := fileio.Reader{Context: ctx, Source: io.LimitReader(response.Body, asset.Size+1), OnRead: func(n int) {
-		progress.DownloadedBytes += int64(n)
-		now := time.Now()
-		if now.Sub(lastUpdate) < ffmpegProgressInterval {
-			return
-		}
-		progress.Percent = min(100, float64(progress.DownloadedBytes)*100/float64(asset.Size))
-		progress.BytesPerSecond = float64(progress.DownloadedBytes-lastBytes) / now.Sub(lastUpdate).Seconds()
-		lastUpdate, lastBytes = now, progress.DownloadedBytes
-		update(progress)
-	}}
-	count, err := io.Copy(io.MultiWriter(destination, digest), reader)
+	count, err := downloadVerifiedFile(ctx, client, verifiedDownloadSpec{
+		URL:          address,
+		UserAgent:    "CI-EXP-plus-runtime-dependency",
+		ExpectedSize: asset.Size,
+		MaxBytes:     maxFFmpegArchiveBytes,
+		SHA256Hex:    asset.SHA256,
+		Label:        "FFmpeg 发布包",
+		OnRead: func(n int) {
+			progress.DownloadedBytes += int64(n)
+			now := time.Now()
+			if now.Sub(lastUpdate) < ffmpegProgressInterval {
+				return
+			}
+			progress.Percent = min(100, float64(progress.DownloadedBytes)*100/float64(asset.Size))
+			progress.BytesPerSecond = float64(progress.DownloadedBytes-lastBytes) / now.Sub(lastUpdate).Seconds()
+			lastUpdate, lastBytes = now, progress.DownloadedBytes
+			update(progress)
+		},
+	}, destination)
 	if err != nil {
 		return err
-	}
-	if count != asset.Size || count > maxFFmpegArchiveBytes {
-		return fmt.Errorf("FFmpeg 发布包字节数不符：需要 %d，收到 %d", asset.Size, count)
-	}
-	if !bytes.Equal(digest.Sum(nil), mustDecodeSHA256(asset.SHA256)) {
-		return errors.New("FFmpeg 发布包 SHA-256 校验失败，未安装文件")
 	}
 	progress.DownloadedBytes, progress.Percent, progress.BytesPerSecond = count, 100, 0
 	update(progress)
 	return nil
-}
-
-func mustDecodeSHA256(value string) []byte {
-	digest, _ := hex.DecodeString(value)
-	return digest
 }
 
 func extractFFmpegExecutables(ctx context.Context, archive *os.File, destination *os.Root, format, goos string) error {
@@ -549,36 +526,15 @@ func extractFFmpegExecutables(ctx context.Context, archive *os.File, destination
 }
 
 func ffmpegArchiveName(raw string, directory bool) (string, error) {
-	if strings.ContainsAny(raw, "\\:\x00") {
-		return "", fmt.Errorf("压缩包路径无效: %q", raw)
-	}
-	name := strings.TrimPrefix(raw, "./")
-	if directory {
-		name = strings.TrimSuffix(name, "/")
-	}
-	if !fs.ValidPath(name) || strings.HasPrefix(name, "/") {
-		return "", fmt.Errorf("压缩包路径无效: %q", raw)
+	name, err := normalizeArchiveEntry(raw, directory)
+	if err != nil || name == "" {
+		return "", err
 	}
 	return path.Base(name), nil
 }
 
 func copyFFmpegExecutable(ctx context.Context, destination *os.Root, name string, input io.Reader, size int64) error {
-	if size < 0 || size > maxFFmpegExpandedBytes {
-		return errors.New("FFmpeg 二进制文件大小超出限制")
-	}
-	output, err := destination.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0700)
-	if err != nil {
-		return err
-	}
-	reader := fileio.Reader{Context: ctx, Source: io.LimitReader(input, size+1)}
-	count, err := io.Copy(output, reader)
-	if err == nil && count != size {
-		err = fmt.Errorf("%s 解压大小不符：需要 %d，收到 %d", name, size, count)
-	}
-	if err == nil {
-		err = output.Sync()
-	}
-	return errors.Join(err, output.Close())
+	return writeExtractedFile(ctx, destination, name, input, size, maxFFmpegExpandedBytes, 0700)
 }
 
 func verifyFFmpegDirectory(ctx context.Context, directory, goos string) error {
@@ -593,19 +549,17 @@ func verifyFFmpegDirectory(ctx context.Context, directory, goos string) error {
 }
 
 func promoteFFmpegDirectory(data *os.Root, staging string) error {
-	if info, err := data.Lstat("bin"); err == nil {
+	info, err := data.Lstat("bin")
+	hasBackup := false
+	if err == nil {
 		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 			return errors.New("软件 bin 目录不是安全的普通目录")
 		}
+		hasBackup = true
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	backup := ".ffmpeg-backup-" + uuid.NewString()
-	info, err := data.Lstat("bin")
-	hasBackup := err == nil && info.IsDir()
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
 	if hasBackup {
 		if err := data.Rename("bin", backup); err != nil {
 			return fmt.Errorf("暂存旧 FFmpeg: %w", err)

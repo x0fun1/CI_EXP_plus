@@ -164,10 +164,7 @@ func (s *MaterialService) PermanentDeleteFolder(id string) error {
 		return errors.New("文件夹编号无效")
 	}
 	_, err := s.purgeMaterials(func(ctx context.Context, tx *sql.Tx) ([]purgedMaterial, error) {
-		const folderIDs = `WITH RECURSIVE folder_tree(id) AS (
-			SELECT id FROM material_folders WHERE id=?
-			UNION SELECT f.id FROM material_folders f JOIN folder_tree t ON f.parent_id=t.id
-		) SELECT id FROM folder_tree`
+		const folderIDs = folderSubtreeCTE + ` SELECT id FROM folder_tree`
 		var rootDeleted int
 		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM material_folders WHERE id=? AND is_deleted=1`, id).Scan(&rootDeleted); err != nil {
 			return nil, err
@@ -179,14 +176,7 @@ func (s *MaterialService) PermanentDeleteFolder(id string) error {
 		if err != nil {
 			return nil, err
 		}
-		// Keep active records reachable if older data or a partial restore left
-		// them below a folder in the trash.
-		if _, err := tx.ExecContext(ctx, `UPDATE materials SET folder_id='',deleted_with_folder=0
-			WHERE folder_id IN (`+folderIDs+`) AND is_deleted=0`, id); err != nil {
-			return nil, err
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE material_folders SET parent_id=''
-			WHERE parent_id IN (`+folderIDs+`) AND is_deleted=0`, id); err != nil {
+		if err := detachActiveBelowFolders(ctx, tx, folderIDs, id); err != nil {
 			return nil, err
 		}
 		_, err = tx.ExecContext(ctx, `DELETE FROM material_folders WHERE id IN (`+folderIDs+`) AND is_deleted=1`, id)
@@ -205,15 +195,24 @@ func (s *MaterialService) EmptyTrash() error {
 			SELECT id FROM material_folders WHERE is_deleted=1
 			UNION SELECT f.id FROM material_folders f JOIN folder_tree t ON f.parent_id=t.id
 		) SELECT id FROM folder_tree`
-		if _, err := tx.ExecContext(ctx, `UPDATE materials SET folder_id='',deleted_with_folder=0 WHERE folder_id IN (`+folderIDs+`) AND is_deleted=0`); err != nil {
-			return nil, err
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE material_folders SET parent_id='' WHERE parent_id IN (`+folderIDs+`) AND is_deleted=0`); err != nil {
+		if err := detachActiveBelowFolders(ctx, tx, folderIDs); err != nil {
 			return nil, err
 		}
 		_, err = tx.ExecContext(ctx, `DELETE FROM material_folders WHERE id IN (`+folderIDs+`) AND is_deleted=1`)
 		return items, err
 	})
+	return err
+}
+
+// Keep active records reachable if older data or a partial restore left them
+// below folders being removed from the trash.
+func detachActiveBelowFolders(ctx context.Context, tx *sql.Tx, folderSubquery string, args ...any) error {
+	if _, err := tx.ExecContext(ctx, `UPDATE materials SET folder_id='',deleted_with_folder=0
+		WHERE folder_id IN (`+folderSubquery+`) AND is_deleted=0`, args...); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE material_folders SET parent_id=''
+		WHERE parent_id IN (`+folderSubquery+`) AND is_deleted=0`, args...)
 	return err
 }
 

@@ -81,10 +81,16 @@ func pruneUpgradeBackups(directory string) error {
 	if err != nil {
 		return err
 	}
-	var backups []string
+	type backupFile struct {
+		name    string
+		version int
+		at      time.Time
+	}
+	var backups []backupFile
 	for _, entry := range entries {
 		name := entry.Name()
-		if !isUpgradeBackup(name) {
+		version, at, ok := parseUpgradeBackup(name)
+		if !ok {
 			continue
 		}
 		info, err := entry.Info()
@@ -92,31 +98,42 @@ func pruneUpgradeBackups(directory string) error {
 			return err
 		}
 		if info.Mode().IsRegular() {
-			backups = append(backups, name)
+			backups = append(backups, backupFile{name: name, version: version, at: at})
 		}
 	}
-	sort.Sort(sort.Reverse(sort.StringSlice(backups)))
-	for _, name := range backups[min(retainedUpgradeBackups, len(backups)):] {
-		if err := os.Remove(filepath.Join(directory, name)); err != nil {
+	sort.Slice(backups, func(i, j int) bool {
+		if !backups[i].at.Equal(backups[j].at) {
+			return backups[i].at.After(backups[j].at)
+		}
+		if backups[i].version != backups[j].version {
+			return backups[i].version > backups[j].version
+		}
+		return backups[i].name > backups[j].name
+	})
+	for _, backup := range backups[min(retainedUpgradeBackups, len(backups)):] {
+		if err := os.Remove(filepath.Join(directory, backup.name)); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func isUpgradeBackup(name string) bool {
+func parseUpgradeBackup(name string) (int, time.Time, bool) {
 	if !strings.HasPrefix(name, "app_v") || !strings.HasSuffix(name, ".db") {
-		return false
+		return 0, time.Time{}, false
 	}
 	withoutExtension := strings.TrimSuffix(strings.TrimPrefix(name, "app_v"), ".db")
 	versionAndStamp := strings.SplitN(withoutExtension, "_", 2)
 	if len(versionAndStamp) != 2 {
-		return false
+		return 0, time.Time{}, false
 	}
 	version, err := strconv.Atoi(versionAndStamp[0])
 	if err != nil || version < 0 {
-		return false
+		return 0, time.Time{}, false
 	}
-	_, err = time.Parse("20060102T150405.000000000Z", versionAndStamp[1])
-	return err == nil
+	at, err := time.Parse("20060102T150405.000000000Z", versionAndStamp[1])
+	if err != nil {
+		return 0, time.Time{}, false
+	}
+	return version, at, true
 }
