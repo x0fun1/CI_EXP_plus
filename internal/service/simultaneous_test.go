@@ -132,19 +132,45 @@ func TestSimultaneousTracksExportPlaybackAndSeparateASR(t *testing.T) {
 	if err != nil || pair == another {
 		t.Fatalf("duplicate split destination = %q, %v", another, err)
 	}
-	stereo, err := exporter.writeSimultaneousAudio(session.ID, filepath.Join(parent, "双声道.wav"), "stereo")
+	stereo, err := exporter.writeSimultaneousAudio(session.ID, filepath.Join(parent, "双声道.mp3"), "stereo")
 	if err != nil {
 		t.Fatal(err)
 	}
-	read := func(path string) []byte {
+	read := func(path, kind string, channels int) []byte {
 		t.Helper()
-		data, err := os.ReadFile(path)
+		assertMP3(t, w, path)
+		decoded, err := media.Run(w.ctx, "ffmpeg", "-v", "error", "-i", path, "-ar", "16000", "-f", "s16le", "pipe:1")
+		if err != nil || len(decoded) != 3400*32*channels {
+			t.Fatalf("%s decoded %d bytes: %v", kind, len(decoded), err)
+		}
+		url, err := w.review.SimultaneousURL(session.ID, kind)
 		if err != nil {
 			t.Fatal(err)
 		}
+		resp, err := http.Get(url)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		data, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(data) != len(decoded)+44 {
+			t.Fatalf("playback stream %s has %d bytes", kind, len(data))
+		}
+		for _, at := range []int{500, 1700, 3100} {
+			for c := 0; c < channels; c++ {
+				i := (at*16*channels + c) * 2
+				diff := int(int16(binary.LittleEndian.Uint16(decoded[i:]))) - int(int16(binary.LittleEndian.Uint16(data[44+i:])))
+				if diff > 250 || diff < -250 {
+					t.Fatalf("%s export channel %d changed by %d at %d", kind, c, diff, at)
+				}
+			}
+		}
 		return data
 	}
-	both, left, right := read(stereo), read(filepath.Join(pair, "原文.wav")), read(filepath.Join(pair, "译文.wav"))
+	both, left, right := read(stereo, "stereo", 2), read(filepath.Join(pair, "原文.mp3"), "source", 1), read(filepath.Join(pair, "译文.mp3"), "target", 1)
 	for kind, data := range map[string][]byte{"source": left, "target": right, "stereo": both} {
 		channels := 1
 		if kind == "stereo" {
@@ -186,8 +212,14 @@ func TestSimultaneousTracksExportPlaybackAndSeparateASR(t *testing.T) {
 		if i >= 2900*16 {
 			l = 0
 		}
-		if sample(both, 2*i) != l || sample(both, 2*i+1) != r || sample(left, i) != l || sample(right, i) != r {
+		if sample(both, 2*i) != sample(left, i) || sample(both, 2*i+1) != sample(right, i) {
 			t.Fatalf("channels shifted or mixed at frame %d", i)
+		}
+		// MP3 is lossy. Verify levels away from the transitions, including the silent tail.
+		if i%1600 == 800 {
+			if dl, dr := int(sample(left, i))-int(l), int(sample(right, i))-int(r); dl > 250 || dl < -250 || dr > 350 || dr < -350 {
+				t.Fatalf("wrong channel levels at %d: %d, %d", i, sample(left, i), sample(right, i))
+			}
 		}
 	}
 	inputs := []reviewInput{{19200, 1100}, {19200, -2222}, {27200, -1500}, {35200, 3100}}
@@ -198,8 +230,16 @@ func TestSimultaneousTracksExportPlaybackAndSeparateASR(t *testing.T) {
 			if calls >= len(inputs) {
 				return "", errors.New("too many clips")
 			}
-			if err := checkReviewClip(clip, inputs[calls]); err != nil {
+			want := inputs[calls]
+			if clip.span.Samples != int64(want.samples) {
+				return "", errors.New("ASR span length changed")
+			}
+			var mid [2]byte
+			if _, err := clip.pcm.ReadAt(mid[:], int64(want.samples)); err != nil {
 				return "", err
+			}
+			if diff := int(int16(binary.LittleEndian.Uint16(mid[:]))) - int(want.value); diff > 350 || diff < -350 {
+				return "", fmt.Errorf("ASR clip %d level differs by %d", calls, diff)
 			}
 			calls++
 			return fmt.Sprint(calls), nil
@@ -258,13 +298,17 @@ func TestSimultaneousLiveVideoASR(t *testing.T) {
 	if err != nil || len(rows) != 1 || !strings.Contains(rows[0].SourceText, "早上") || !strings.Contains(strings.ToLower(rows[0].TargetText), "chief") {
 		t.Fatalf("expected a Chinese original and an English interpretation: %+v, %v", rows, err)
 	}
-	out, err := NewExportService(w).writeSimultaneousAudio(session.ID, filepath.Join(t.TempDir(), "stereo.wav"), "stereo")
+	out, err := NewExportService(w).writeSimultaneousAudio(session.ID, filepath.Join(t.TempDir(), "stereo.mp3"), "stereo")
 	if err != nil {
 		t.Fatal(err)
 	}
 	probe, err := media.Run(w.ctx, "ffprobe", "-v", "error", "-show_entries", "stream=channels,duration", "-of", "default=nw=1", out)
-	if err != nil || !strings.Contains(string(probe), "channels=2") || !strings.Contains(string(probe), "duration=7.152") {
+	if err != nil || !strings.Contains(string(probe), "channels=2") {
 		t.Fatalf("stereo probe: %s, %v", probe, err)
+	}
+	decoded, err := media.Run(w.ctx, "ffmpeg", "-v", "error", "-i", out, "-ar", "16000", "-f", "s16le", "pipe:1")
+	if err != nil || len(decoded) != 7152*32*2 {
+		t.Fatalf("stereo length %d bytes: %v", len(decoded), err)
 	}
 	t.Logf("Chinese video and English microphone sample recognized independently. Export: %s", probe)
 }

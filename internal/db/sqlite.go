@@ -62,7 +62,7 @@ CREATE TABLE IF NOT EXISTS prompt_templates (
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );`
 
-const schemaVersion = 9
+const schemaVersion = 10
 
 func Open(ctx context.Context, path string) (*sql.DB, error) {
 	abs, err := filepath.Abs(path)
@@ -196,6 +196,23 @@ PRAGMA user_version=7;`); err != nil {
 		}
 		if _, err := tx.ExecContext(ctx, `PRAGMA user_version=9`); err != nil {
 			return fmt.Errorf("记录练习模式版本: %w", err)
+		}
+	}
+	if version < 10 {
+		if _, err := tx.ExecContext(ctx, `
+CREATE TABLE IF NOT EXISTS recording_drafts (
+    session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+    id TEXT UNIQUE NOT NULL,
+    seq_index INTEGER NOT NULL,
+    source_start_ms INTEGER NOT NULL,
+    source_end_ms INTEGER NOT NULL,
+    parts INTEGER NOT NULL,
+    samples INTEGER NOT NULL,
+    last_hash BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_material_created ON sessions(material_id,created_at DESC);
+PRAGMA user_version=10;`); err != nil {
+			return fmt.Errorf("升级分片录音与素材练习索引: %w", err)
 		}
 	}
 	return tx.Commit()

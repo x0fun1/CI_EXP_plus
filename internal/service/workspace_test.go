@@ -155,7 +155,7 @@ func TestPracticeRecordingStreamingAndExport(t *testing.T) {
 		t.Fatal("an overlapping source interval was saved")
 	}
 	second, err := segments.SaveRecording(session.ID, 700, session.DurationMs, encoded)
-	if err != nil || second.SeqIndex != 2 || filepath.Base(second.TargetAudioPath) != "seg_002.wav" {
+	if err != nil || second.SeqIndex != 2 || filepath.Base(second.TargetAudioPath) != "seg_002.mp3" {
 		t.Fatalf("second recording: %+v, %v", second, err)
 	}
 	state, err := studio.GetSession(session.ID)
@@ -184,15 +184,14 @@ func TestPracticeRecordingStreamingAndExport(t *testing.T) {
 	if err != nil || len(list) != 2 {
 		t.Fatalf("recording history: %d, %v", len(list), err)
 	}
-	for _, format := range []string{"wav", "mp3"} {
-		destination := filepath.Join(parent, "导出的译文."+format)
-		if err := NewExportService(w).writeAudio(destination, format, list); err != nil {
-			t.Fatal(err)
-		}
-		info, err := media.Probe(ctx, destination)
-		if err != nil || info.DurationMs < 3200 || info.DurationMs > 3350 {
-			t.Fatalf("export %s: %+v, %v", format, info, err)
-		}
+	destination := filepath.Join(parent, "导出的译文.mp3")
+	if err := NewExportService(w).writeAudio(destination, list); err != nil {
+		t.Fatal(err)
+	}
+	assertMP3(t, w, destination)
+	info, err := media.Probe(ctx, destination)
+	if err != nil || info.DurationMs < 3200 || info.DurationMs > 3350 {
+		t.Fatalf("export MP3: %+v, %v", info, err)
 	}
 	if report := markdownReport(state, list); !strings.Contains(report, "00:00:00.700") || !strings.Contains(report, "## 片段 02") {
 		t.Fatal("export does not contain both aligned segments")

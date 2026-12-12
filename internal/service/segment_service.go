@@ -1,7 +1,7 @@
 package service
 
 import (
-	"ci-trainer/internal/fileio"
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/base64"
@@ -26,8 +26,14 @@ type SegmentService struct{ w *Workspace }
 
 func NewSegmentService(w *Workspace) *SegmentService { return &SegmentService{w: w} }
 
-func (s *SegmentService) SetSimultaneousCapturePending(pending bool) {
-	s.w.simCapturePending.Store(pending)
+func (s *SegmentService) SetCapturePending(pending bool) error {
+	if pending {
+		if _, err := media.Tool("ffmpeg"); err != nil {
+			return err
+		}
+	}
+	s.w.capturePending.Store(pending)
+	return nil
 }
 
 func (s *SegmentService) ListSegments(sessionID string) ([]model.Segment, error) {
@@ -141,23 +147,28 @@ func (s *SegmentService) SaveSimultaneousRecording(sessionID string, startMs, en
 	return s.saveRecording(sessionID, model.Simultaneous, startMs, endMs, wavBase64)
 }
 
+func decodeRecording(wavBase64 string) ([]byte, int, error) {
+	if len(wavBase64) > base64.StdEncoding.EncodedLen(maxRecordingBytes) {
+		return nil, 0, errors.New("单次录音传输超过 64 MiB")
+	}
+	wav, err := base64.StdEncoding.DecodeString(wavBase64)
+	if err != nil || len(wav) > maxRecordingBytes {
+		return nil, 0, errors.New("录音传输不完整或过大")
+	}
+	return media.RecordingPCM(wav)
+}
+
 func (s *SegmentService) saveRecording(sessionID, mode string, startMs, endMs int64, wavBase64 string) (model.Segment, error) {
 	if !validID(sessionID) || startMs < 0 || endMs <= startMs {
 		return model.Segment{}, errors.New("录音对应的原文时间范围无效")
 	}
-	if len(wavBase64) > base64.StdEncoding.EncodedLen(maxRecordingBytes) {
-		return model.Segment{}, errors.New("单段录音大小超过 64 MiB")
-	}
-	wav, err := base64.StdEncoding.DecodeString(wavBase64)
-	if err != nil {
-		return model.Segment{}, errors.New("录音传输不完整")
-	}
-	pcm, err := media.WAVPCM(wav)
+	pcm, rate, err := decodeRecording(wavBase64)
 	if err != nil {
 		return model.Segment{}, err
 	}
 	samples := int64(len(pcm)) / media.PCMFrameBytes
-	durationMs := max(int64(1), samples/reviewSamplesPerMs)
+	samplesPerMs := int64(rate / 1000)
+	durationMs := max(int64(1), samples/samplesPerMs)
 	s.w.files.Lock()
 	defer s.w.files.Unlock()
 	ctx := s.w.ctx
@@ -202,13 +213,24 @@ func (s *SegmentService) saveRecording(sessionID, mode string, startMs, endMs in
 		if lastID != "" && startMs != lastEnd {
 			return model.Segment{}, errors.New("同传录音需要紧接上次保存的位置")
 		}
-		if samples%reviewSamplesPerMs != 0 || durationMs < span ||
+		if samples%samplesPerMs != 0 || durationMs < span ||
 			(durationMs > span && (endMs != session.DurationMs || durationMs-span > maxInterpretationTailMs)) {
 			return model.Segment{}, errors.New("同传录音时长与原文播放区间不一致")
 		}
 	}
-	seq := lastSeq + 1
-	id := uuid.NewString()
+	if draft, err := s.readDraft(tx, sessionID); err != nil {
+		return model.Segment{}, err
+	} else if draft != nil {
+		return model.Segment{}, errors.New("请先处理上次中断的录音")
+	}
+	return s.commitRecording(tx, session, uuid.NewString(), lastSeq+1, startMs, endMs, durationMs, func(path string) error {
+		return media.EncodeRecording(ctx, path, bytes.NewReader(pcm), rate)
+	})
+}
+
+// Only publish the segment after the final MP3 has been synced and renamed.
+func (s *SegmentService) commitRecording(tx *sql.Tx, session model.Session, id string, seq int, startMs, endMs, durationMs int64, write func(string) error) (model.Segment, error) {
+	ctx, sessionID := s.w.ctx, session.ID
 	created := time.Now().UTC()
 	dir := s.w.sessionDir(sessionID)
 	if err := os.MkdirAll(dir, 0700); err != nil {
@@ -228,7 +250,7 @@ func (s *SegmentService) saveRecording(sessionID, mode string, startMs, endMs in
 	if _, err := tx.ExecContext(ctx, `UPDATE sessions SET status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?`, status, sessionID); err != nil {
 		return model.Segment{}, err
 	}
-	if err := fileio.WriteAtomic(path, wav); err != nil {
+	if err := write(path); err != nil {
 		return model.Segment{}, fmt.Errorf("保存录音文件: %w", err)
 	}
 	if err := tx.Commit(); err != nil {

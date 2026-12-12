@@ -18,7 +18,8 @@ import (
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
-const mediaPatterns = "*.mp3;*.wav;*.m4a;*.flac;*.mp4;*.mkv;*.webm;*.mov;*.ogg;*.aac;*.opus"
+const mediaPatterns = "*.mp3;*.wav;*.wave;*.m4a;*.m4b;*.flac;*.ogg;*.oga;*.opus;*.aac;*.wma;*.aif;*.aiff;*.aifc;*.alac;*.amr;*.au;*.caf;*.ape;*.ac3;*.eac3;*.mka;*.mp2;*.ra;*.weba;*.wv;" +
+	"*.mp4;*.m4v;*.mkv;*.webm;*.mov;*.avi;*.wmv;*.mpeg;*.mpg;*.mpe;*.ts;*.m2ts;*.mts;*.vob;*.flv;*.f4v;*.3gp;*.3g2;*.ogv;*.asf;*.rm;*.rmvb;*.mxf;*.divx"
 
 var errOriginalMaterialDeleted = errors.New("原素材已被彻底删除，无法重新练习")
 
@@ -256,7 +257,17 @@ func (s *SessionService) SourceURL(id string) (string, error) {
 }
 
 func (s *SessionService) ListSessions() ([]model.SessionSummary, error) {
-	sessions, err := db.Sessions(s.w.ctx, s.w.db)
+	return s.sessionPaths(db.Sessions(s.w.ctx, s.w.db))
+}
+
+func (s *SessionService) ListMaterialSessions(materialID string) ([]model.SessionSummary, error) {
+	if !validID(materialID) {
+		return nil, errors.New("素材编号无效")
+	}
+	return s.sessionPaths(db.MaterialSessions(s.w.ctx, s.w.db, materialID))
+}
+
+func (s *SessionService) sessionPaths(sessions []model.SessionSummary, err error) ([]model.SessionSummary, error) {
 	if err != nil {
 		return nil, err
 	}
@@ -272,7 +283,8 @@ func (s *SessionService) FinishSession(id string) (model.Session, error) {
 	s.w.files.Lock()
 	defer s.w.files.Unlock()
 	result, err := s.w.db.ExecContext(s.w.ctx, `UPDATE sessions SET status='completed',updated_at=CURRENT_TIMESTAMP
-		WHERE id=? AND EXISTS (SELECT 1 FROM segments WHERE session_id=?)`, id, id)
+		WHERE id=? AND EXISTS (SELECT 1 FROM segments WHERE session_id=?)
+		AND NOT EXISTS (SELECT 1 FROM recording_drafts WHERE session_id=?)`, id, id, id)
 	if err := changed(result, err, "练习或可完成的录音片段"); err != nil {
 		return model.Session{}, err
 	}

@@ -5,7 +5,6 @@ import (
 	"ci-trainer/internal/fileio"
 	"ci-trainer/internal/media"
 	"ci-trainer/internal/model"
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,7 +13,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 )
 
 type ExportService struct{ w *Workspace }
@@ -22,8 +20,8 @@ type ExportService struct{ w *Workspace }
 func NewExportService(w *Workspace) *ExportService { return &ExportService{w: w} }
 
 func (s *ExportService) ExportAudio(sessionID, format string) (string, error) {
-	if format != "mp3" && format != "wav" {
-		return "", errors.New("音频导出格式必须为 MP3 或 WAV")
+	if format != "mp3" {
+		return "", errors.New("音频导出格式必须为 MP3")
 	}
 	session, _, err := s.material(sessionID)
 	if err != nil {
@@ -42,7 +40,7 @@ func (s *ExportService) ExportAudio(sessionID, format string) (string, error) {
 	if err := s.checkDestination(dest, session, segments); err != nil {
 		return "", err
 	}
-	if err := s.writeAudio(dest, format, segments); err != nil {
+	if err := s.writeAudio(dest, segments); err != nil {
 		return "", err
 	}
 	return dest, nil
@@ -59,7 +57,7 @@ func (s *ExportService) ExportMergedAudio(sessionID string) (string, error) {
 	if session.MergedAudioPath == "" {
 		return "", errors.New("此练习尚未生成原译融合音频")
 	}
-	dest, err := s.pickDestination(session.Title+"-原译融合", "wav", "导出原译融合音频")
+	dest, err := s.pickDestination(session.Title+"-原译融合", "mp3", "导出原译融合 MP3")
 	if err != nil || dest == "" {
 		return "", err
 	}
@@ -80,6 +78,9 @@ func (s *ExportService) writeMergedAudio(dest string, session model.Session, seg
 		return fmt.Errorf("无法读取已生成的融合音频: %w", err)
 	}
 	defer wave.file.Close()
+	if !wave.compressed {
+		return media.EncodeTrack(s.w.ctx, dest, wave.file)
+	}
 	output, err := os.CreateTemp(filepath.Dir(dest), ".ci-audio-*")
 	if err != nil {
 		return err
@@ -193,50 +194,15 @@ func (s *ExportService) checkDestination(dest string, session model.Session, seg
 	return nil
 }
 
-func (s *ExportService) writeAudio(dest, format string, segments []model.Segment) error {
-	var manifest strings.Builder
-	manifest.WriteString("ffconcat version 1.0\n")
-	for _, segment := range segments {
-		absolute := s.w.recordingPath(segment)
-		path := filepath.ToSlash(absolute)
-		if absolute == "" || strings.ContainsAny(path, "\r\n") {
+func (s *ExportService) writeAudio(dest string, segments []model.Segment) error {
+	paths := make([]string, len(segments))
+	for i, segment := range segments {
+		paths[i] = s.w.recordingPath(segment)
+		if paths[i] == "" {
 			return fmt.Errorf("片段 %d 的录音路径无效", segment.SeqIndex)
 		}
-		if stat, err := os.Stat(absolute); err != nil || !stat.Mode().IsRegular() {
-			return fmt.Errorf("找不到片段 %d 的录音文件", segment.SeqIndex)
-		}
-		fmt.Fprintf(&manifest, "file '%s'\n", strings.ReplaceAll("file:"+path, "'", "'\\''"))
 	}
-	list, err := os.CreateTemp(s.w.root, "concat-*.ffconcat")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(list.Name())
-	_, writeErr := list.WriteString(manifest.String())
-	if err := errors.Join(writeErr, list.Close()); err != nil {
-		return err
-	}
-	output, err := os.CreateTemp(filepath.Dir(dest), ".ci-audio-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(output.Name())
-	if err := output.Close(); err != nil {
-		return err
-	}
-	args := []string{"-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-protocol_whitelist", "file",
-		"-i", list.Name(), "-map", "0:a:0", "-ar", "16000", "-ac", "1"}
-	if format == "mp3" {
-		args = append(args, "-c:a", "libmp3lame", "-q:a", "3")
-	} else {
-		args = append(args, "-c:a", "pcm_s16le")
-	}
-	ctx, cancel := context.WithTimeout(s.w.ctx, 15*time.Minute)
-	defer cancel()
-	if _, err := media.Run(ctx, "ffmpeg", append(args, "-f", format, output.Name())...); err != nil {
-		return err
-	}
-	return os.Rename(output.Name(), dest)
+	return media.JoinMP3(s.w.ctx, dest, paths,0)
 }
 
 func markdownReport(session model.Session, segments []model.Segment) string {

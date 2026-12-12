@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -215,7 +216,7 @@ func (s *ReviewService) run(ctx context.Context, session model.Session, segments
 		return err
 	}
 	defer wave.file.Close()
-	state.MergedAudioPath = s.w.mergedReviewPath(session.ID)
+	state.MergedAudioPath = wave.file.Name()
 	state.Percent = reviewMergePercent
 	if err := ctx.Err(); err != nil {
 		return err
@@ -239,6 +240,15 @@ func (s *ReviewService) run(ctx context.Context, session model.Session, segments
 	defer func() {
 		s.returnEngine(resident, keep && ctx.Err() == nil)
 	}()
+	if wave.compressed {
+		decoded, err := wave.decodeForASR(ctx)
+		if err != nil {
+			return err
+		}
+		defer os.Remove(decoded.file.Name())
+		defer decoded.file.Close()
+		wave = decoded
+	}
 	if err := s.transcribe(ctx, wave, resident.engine, segments, state); err != nil {
 		return err
 	}

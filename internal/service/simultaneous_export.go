@@ -1,15 +1,13 @@
 package service
 
 import (
-	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 
 	"ci-trainer/internal/db"
-	"ci-trainer/internal/fileio"
+	"ci-trainer/internal/media"
 	"ci-trainer/internal/model"
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 )
@@ -27,7 +25,7 @@ func (s *ExportService) ExportSimultaneousAudio(sessionID, layout string) (strin
 	}
 	var dest string
 	if layout == "stereo" {
-		dest, err = s.pickDestination(session.Title+"-同传双声道", "wav", "保存双声道 WAV（左原文、右译文）")
+		dest, err = s.pickDestination(session.Title+"-同传双声道", "mp3", "保存双声道 MP3（左原文、右译文）")
 	} else {
 		dest, err = runtime.OpenDirectoryDialog(s.w.wails, runtime.OpenDialogOptions{
 			Title: "选择保存原文和译文的文件夹", CanCreateDirectories: true,
@@ -59,7 +57,7 @@ func (s *ExportService) writeSimultaneousAudio(id, dest, layout string) (string,
 		if err != nil {
 			return err
 		}
-		return writeTrack(s.w.ctx, path, track)
+		return media.EncodeTrack(s.w.ctx, path, track)
 	}
 	if layout == "stereo" {
 		if err := s.checkDestination(dest, session, segments); err != nil {
@@ -84,8 +82,8 @@ func (s *ExportService) writeSimultaneousAudio(id, dest, layout string) (string,
 		return "", err
 	}
 	defer os.Remove(stage)
-	original := filepath.Join(stage, "原文.wav")
-	translation := filepath.Join(stage, "译文.wav")
+	original := filepath.Join(stage, "原文.mp3")
+	translation := filepath.Join(stage, "译文.mp3")
 	defer os.Remove(original)
 	defer os.Remove(translation)
 	if err := write(original, "source"); err != nil {
@@ -109,23 +107,4 @@ func (s *ExportService) writeSimultaneousAudio(id, dest, layout string) (string,
 		}
 		return out, nil
 	}
-}
-
-func writeTrack(ctx context.Context, dest string, track *io.SectionReader) error {
-	output, err := os.CreateTemp(filepath.Dir(dest), ".ci-audio-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(output.Name())
-	n, err := io.Copy(output, fileio.Reader{Context: ctx, Source: track})
-	if err == nil && n != track.Size() {
-		err = io.ErrUnexpectedEOF
-	}
-	if err == nil {
-		err = output.Sync()
-	}
-	if err := errors.Join(err, output.Close(), ctx.Err()); err != nil {
-		return fmt.Errorf("保存同传音频: %w", err)
-	}
-	return os.Rename(output.Name(), dest)
 }

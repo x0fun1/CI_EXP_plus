@@ -16,7 +16,8 @@ import (
 // one shared timeline for both range requests and exports, without duplicating
 // the cache on disk. A trailing interpretation is paired with source silence.
 type simultaneousTrack struct {
-	wave       *reviewWave
+	pcm        io.ReaderAt
+	dataOffset int64
 	segments   []model.Segment
 	kind       string
 	header     [reviewWAVHeaderLen]byte
@@ -33,7 +34,10 @@ func newSimultaneousTrack(wave *reviewWave, segments []model.Segment, kind strin
 	}
 	last := segments[len(segments)-1]
 	duration := last.SourceStartMs - segments[0].SourceStartMs + last.TargetDurationMs
-	t := &simultaneousTrack{wave: wave, segments: segments, kind: kind, frameBytes: media.PCMFrameBytes}
+	t := &simultaneousTrack{pcm: wave.file, dataOffset: wave.dataOffset, segments: segments, kind: kind, frameBytes: media.PCMFrameBytes}
+	if wave.compressed {
+		t.pcm = &mp3ReviewReader{ctx: wave.ctx, path: wave.file.Name(), samples: wave.samples}
+	}
 	if kind == "stereo" {
 		t.frameBytes *= 2
 	}
@@ -80,7 +84,7 @@ func (t *simultaneousTrack) ReadAt(p []byte, off int64) (int, error) {
 		}
 		sourceLen := (seg.SourceEndMs - seg.SourceStartMs) * reviewSamplesPerMs
 		read := func(dst []byte, start int64) error {
-			_, err := t.wave.file.ReadAt(dst, t.wave.dataOffset+(start+local)*media.PCMFrameBytes)
+			_, err := t.pcm.ReadAt(dst, t.dataOffset+(start+local)*media.PCMFrameBytes)
 			return err
 		}
 		if t.kind != "target" {
@@ -134,6 +138,9 @@ func (w *Workspace) simultaneousCache(ctx context.Context, id string) (*reviewWa
 		return nil, nil, err
 	}
 	wave, err := w.cachedReviewAudio(session, segments)
+	if err == nil {
+		wave.ctx = ctx
+	}
 	return wave, segments, err
 }
 

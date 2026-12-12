@@ -77,6 +77,7 @@ async (page) => {
         OpenLibraryFolder: async () => {}, OpenDataFolder: async () => {}, PickLibraryFolder: async () => '', ChangeLibraryPath: async () => ({}), ResetLibraryPathToDefault: async () => ({}),
       },
       SegmentService: {
+        SetCapturePending: async () => {}, GetRecordingDraft: async () => null,
         ListSegments: async id => id === 'fresh-session' ? [] : segments, GetCuePoints: async () => [4000, 8000], SetCuePoints: async (_id, points) => points,
         SaveRecording: async () => segments[0], RecordingURL: async () => target,
       },

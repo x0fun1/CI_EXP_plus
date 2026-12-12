@@ -1,13 +1,13 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
-import { Archive, ArrowDownAZ, ArrowUpAZ, AudioLines, Check, ChevronRight, CircleCheck, Clock3, Film, Folder, FolderInput, FolderOpen, FolderPlus, LibraryBig, LoaderCircle, Pencil, Play, RotateCcw, Trash2, Upload, X } from 'lucide-vue-next'
+import { Archive, ArrowDownAZ, ArrowUpAZ, AudioLines, Check, ChevronRight, CircleCheck, Clock3, Columns2, Film, Folder, FolderInput, FolderOpen, FolderPlus, LibraryBig, LoaderCircle, Pencil, Play, RotateCcw, Trash2, Upload, X } from 'lucide-vue-next'
 import { clock, errorText, formatBytes, services, type Material, type MaterialFolder, type MaterialListing, type MaterialTrash, type PracticeMode, type Session } from '../api'
 import { allowsMaterialDrop, materialDragType, trashDaysRemaining, trashRetentionDays } from '../material_rules'
 import { useVirtualRows } from '../virtual_rows'
 import RuntimeErrorNotice from '../components/RuntimeErrorNotice.vue'
 
-const props = defineProps<{ practiceMode: PracticeMode }>()
-const emit = defineEmits<{ practice: [session: Session] }>()
+const props = defineProps<{ practiceMode: PracticeMode; initialFolder?: string }>()
+const emit = defineEmits<{ practice: [session: Session]; compare: [material: Material] }>()
 const listing = shallowRef<MaterialListing>({ folder: null, folders: [], materials: [], trashCount: 0 })
 const folderTree = shallowRef<MaterialFolder[]>([])
 const trash = shallowRef<MaterialTrash>({ folders: [], materials: [] })
@@ -573,7 +573,7 @@ onMounted(() => {
   }, 60_000)
   void run('正在读取素材…', async () => {
     sortOrder.value = await services().MaterialService.MaterialSortOrder()
-    await loadFolder('')
+    await loadFolder(props.initialFolder ?? '')
   })
 })
 onBeforeUnmount(() => {
@@ -739,6 +739,7 @@ onBeforeUnmount(() => {
             <div class="mt-2 flex flex-wrap items-center justify-between gap-2">
               <button type="button" class="btn" :disabled="!!pending" @click="practice(card.item)"><Play :size="15" />开始练习</button>
               <div class="flex items-center gap-1">
+                <button type="button" class="icon-btn" :disabled="!!pending" :aria-label="`对比 ${card.item.name} 的历次练习`" title="多次练习对比" @click="emit('compare', card.item)"><Columns2 :size="16" /></button>
                 <button type="button" class="icon-btn" :disabled="!!pending" :aria-label="`移动素材 ${card.item.name} 到文件夹`" title="移动到文件夹" @click="moveToFolder([card.item.id])"><FolderInput :size="16" /></button>
                 <button type="button" class="icon-btn hover-danger" :disabled="!!pending" :aria-label="`将素材 ${card.item.name} 移入回收站`" title="将素材移入回收站" @click="moveToTrash('material', card.item)"><Trash2 :size="16" /></button>
               </div>

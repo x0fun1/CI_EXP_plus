@@ -14,7 +14,11 @@ type AudioWindow struct{ StartMs, EndMs int64 }
 // DecodePCM streams a normalized audio track. A window preserves the original
 // playback timeline, padding silence if the selected audio ends before video.
 func DecodePCM(ctx context.Context, path string, window *AudioWindow, consume func(io.Reader) error) error {
-	const samplesPerMs = PCMRate / 1000
+	return decodeMono(ctx, path, window, PCMRate, consume)
+}
+
+func decodeMono(ctx context.Context, path string, window *AudioWindow, rate int, consume func(io.Reader) error) error {
+	samplesPerMs := int64(rate / 1000)
 	args := []string{"-nostdin", "-hide_banner", "-loglevel", "error"}
 	if window != nil {
 		duration := window.EndMs - window.StartMs
@@ -23,7 +27,7 @@ func DecodePCM(ctx context.Context, path string, window *AudioWindow, consume fu
 		}
 		args = append(args, "-ss", seconds(window.StartMs), "-i", path, "-t", seconds(duration))
 		samples := strconv.FormatInt(duration*samplesPerMs, 10)
-		filter := "aresample=16000:async=1:first_pts=0,apad=whole_len=" + samples + ",atrim=end_sample=" + samples
+		filter := "aresample=" + strconv.Itoa(rate) + ":async=1:first_pts=0,apad=whole_len=" + samples + ",atrim=end_sample=" + samples
 		args = append(args, "-af", filter)
 	} else {
 		args = append(args, "-i", path)
@@ -34,7 +38,7 @@ func DecodePCM(ctx context.Context, path string, window *AudioWindow, consume fu
 	}
 	child, cancel := context.WithCancel(ctx)
 	defer cancel()
-	cmd := Command(child, binary, append(args, "-map", "0:a:0", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", "-f", "s16le", "pipe:1")...)
+	cmd := Command(child, binary, append(args, "-map", "0:a:0", "-ac", "1", "-ar", strconv.Itoa(rate), "-c:a", "pcm_s16le", "-f", "s16le", "pipe:1")...)
 	var stderr logTail
 	cmd.Stderr = &stderr
 	cmd.WaitDelay = 2 * time.Second

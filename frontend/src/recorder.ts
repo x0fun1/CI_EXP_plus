@@ -1,4 +1,5 @@
-const rate = 16000
+const rate = 48000
+export const checkpointMs = 20_000
 
 export interface Capture {
   chunks: Float32Array[]
@@ -13,6 +14,7 @@ export class Microphone {
   private meter?: Float32Array<ArrayBuffer>
   private chunks: Float32Array[] = []
   private stopCapture?: () => void
+  private onSamples?: () => void
   private closed = false
 
   async prepare(noiseSuppression: boolean) {
@@ -40,7 +42,10 @@ export class Microphone {
       const node = new AudioWorkletNode(context, 'pcm-recorder', { channelCount: 1, channelCountMode: 'explicit' })
       node.port.onmessage = ({ data }) => {
         if (data === 'stopped') this.stopCapture?.()
-        else if (data instanceof Float32Array) this.chunks.push(data)
+        else if (data instanceof Float32Array) {
+          this.chunks.push(data)
+          this.onSamples?.()
+        }
       }
       input.connect(analyser)
       analyser.connect(node)
@@ -80,9 +85,10 @@ export class Microphone {
     volume.disconnect()
   }
 
-  start(disconnected?: () => void) {
+  start(disconnected?: () => void, onSamples?: () => void) {
     if (!this.node || !this.stream?.active) throw new Error('麦克风已断开，请连接设备后重试。')
     for (const input of this.stream.getAudioTracks()) input.onended = disconnected ?? null
+    this.onSamples = onSamples
     this.chunks = []
     this.node.port.postMessage('start')
   }
@@ -99,25 +105,11 @@ export class Microphone {
   // retained for the next window so a checkpoint never drops or repeats audio.
   takeWindow(durationMs: number): Capture | undefined {
     if (!this.context) return
-    const sampleRate = this.context.sampleRate
-    const samples = Math.round(durationMs * sampleRate / 1000)
-    let available = 0
-    for (const [i, block] of this.chunks.entries()) {
-      if (available + block.length < samples) {
-        available += block.length
-        continue
-      }
-      const used = samples - available
-      const chunks = this.chunks.splice(0, i + 1)
-      if (used < block.length) {
-        chunks[i] = block.subarray(0, used)
-        this.chunks.unshift(block.subarray(used))
-      }
-      return { chunks, sampleRate }
-    }
+    return takeWindow({ chunks: this.chunks, sampleRate: this.context.sampleRate }, durationMs)
   }
 
   async stopCaptureBuffer(): Promise<Capture> {
+    this.onSamples = undefined
     const node = this.node
     const context = this.context
     if (!node || !context) throw new Error('没有可保存的录音。')
@@ -135,10 +127,6 @@ export class Microphone {
     return { chunks, sampleRate: context.sampleRate }
   }
 
-  async stop(): Promise<Blob> {
-    return renderWAV(await this.stopCaptureBuffer())
-  }
-
   private stopInputs() {
     this.stream?.getTracks().forEach(track => {
       track.onended = null
@@ -147,6 +135,7 @@ export class Microphone {
   }
 
   release() {
+    this.onSamples = undefined
     this.stopInputs()
     this.chunks = []
     this.node?.disconnect()
@@ -163,6 +152,23 @@ export class Microphone {
     this.closed = true
     this.release()
     this.chunks = []
+  }
+}
+
+export function takeWindow(capture: Capture, durationMs: number): Capture | undefined {
+  const { chunks, sampleRate } = capture
+  let remaining = Math.round(durationMs * sampleRate / 1000)
+  for (const [index, block] of chunks.entries()) {
+    if (remaining > block.length) {
+      remaining -= block.length
+      continue
+    }
+    const taken = chunks.splice(0, index + 1)
+    if (remaining < block.length) {
+      taken[index] = block.subarray(0, remaining)
+      chunks.unshift(block.subarray(remaining))
+    }
+    return { chunks: taken, sampleRate }
   }
 }
 

@@ -10,6 +10,7 @@ import (
 
 const (
 	PCMRate       = 16000
+	CaptureRate   = 48000
 	PCMFrameBytes = 2
 	MaxWAVPCMSize = (1 << 32) - 37 // Standard RIFF/WAV stores its size in a uint32.
 )
@@ -17,6 +18,7 @@ const (
 type WAVLayout struct {
 	DataOffset int64
 	Samples    int64
+	Rate       int
 }
 
 // OpenWAV inspects only the RIFF headers of a 16 kHz mono 16-bit PCM file.
@@ -33,7 +35,7 @@ func OpenWAV(path string) (*os.File, WAVLayout, error) {
 		file.Close()
 		return nil, WAVLayout{}, err
 	}
-	layout, err := readWAVLayout(file, info.Size())
+	layout, err := readWAVLayout(file, info.Size(), false)
 	if err != nil {
 		file.Close()
 		return nil, WAVLayout{}, err
@@ -43,14 +45,25 @@ func OpenWAV(path string) (*os.File, WAVLayout, error) {
 
 // WAVPCM returns a view of the normalized mono samples without copying them.
 func WAVPCM(data []byte) ([]byte, error) {
-	layout, err := readWAVLayout(bytes.NewReader(data), int64(len(data)))
-	if err != nil {
-		return nil, err
-	}
-	return data[layout.DataOffset : layout.DataOffset+layout.Samples*PCMFrameBytes], nil
+	pcm, _, err := readPCM(data, false)
+	return pcm, err
 }
 
-func readWAVLayout(input io.ReaderAt, size int64) (WAVLayout, error) {
+// RecordingPCM validates the in-memory transport. Review and ASR inputs
+// continue to require 16 kHz, while the microphone can preserve 48 kHz.
+func RecordingPCM(data []byte) ([]byte, int, error) {
+	return readPCM(data, true)
+}
+
+func readPCM(data []byte, capture bool) ([]byte, int, error) {
+	layout, err := readWAVLayout(bytes.NewReader(data), int64(len(data)), capture)
+	if err != nil {
+		return nil, 0, err
+	}
+	return data[layout.DataOffset : layout.DataOffset+layout.Samples*PCMFrameBytes], layout.Rate, nil
+}
+
+func readWAVLayout(input io.ReaderAt, size int64, capture bool) (WAVLayout, error) {
 	var header [16]byte
 	if size < 44 {
 		return WAVLayout{}, errors.New("WAV 文件头无效或文件不完整")
@@ -84,11 +97,16 @@ func readWAVLayout(input io.ReaderAt, size int64) (WAVLayout, error) {
 			if _, err := input.ReadAt(header[:], offset); err != nil {
 				return WAVLayout{}, err
 			}
+			rate := binary.LittleEndian.Uint32(header[4:8])
 			if binary.LittleEndian.Uint16(header[:2]) != 1 || binary.LittleEndian.Uint16(header[2:4]) != 1 ||
-				binary.LittleEndian.Uint32(header[4:8]) != PCMRate || binary.LittleEndian.Uint32(header[8:12]) != PCMRate*PCMFrameBytes ||
+				(rate != PCMRate && (!capture || rate != CaptureRate)) || binary.LittleEndian.Uint32(header[8:12]) != rate*PCMFrameBytes ||
 				binary.LittleEndian.Uint16(header[12:14]) != PCMFrameBytes || binary.LittleEndian.Uint16(header[14:16]) != 16 {
+				if capture {
+					return WAVLayout{}, errors.New("录音必须为 48 或 16 kHz、单声道、16 位 PCM")
+				}
 				return WAVLayout{}, errors.New("音频必须为 16 kHz、单声道、16 位 PCM WAV")
 			}
+			layout.Rate = int(rate)
 			formatOK = true
 		case "data":
 			if layout.DataOffset != 0 || length == 0 || length%PCMFrameBytes != 0 {

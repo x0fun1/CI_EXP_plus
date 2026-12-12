@@ -6,10 +6,11 @@ import Dashboard from './pages/Dashboard.vue'
 import MaterialLibrary from './pages/MaterialLibrary.vue'
 import Studio from './pages/Studio.vue'
 import Review from './pages/Review.vue'
+import PracticeComparison from './pages/PracticeComparison.vue'
 import Settings from './pages/Settings.vue'
 import ImportZone from './components/ImportZone.vue'
 
-type Page = 'dashboard' | 'materials' | 'studio' | 'review' | 'settings'
+type Page = 'dashboard' | 'materials' | 'studio' | 'review' | 'settings' | 'comparison'
 type Appearance = 'system' | 'light' | 'dark'
 type SettingsTab = 'storage' | 'asr' | 'runtime' | 'profiles' | 'prompts' | 'appearance'
 const navigation = [
@@ -27,6 +28,8 @@ const transparencyPreference = localStorage.getItem('reduce-transparency')
 const transparencyQuerySupported = window.matchMedia?.('(prefers-reduced-transparency: no-preference)').matches || window.matchMedia?.('(prefers-reduced-transparency: reduce)').matches
 const reduceTransparency = ref(transparencyPreference === 'true' || (transparencyPreference !== 'false' && !transparencyQuerySupported))
 const page = ref<Page>('dashboard')
+const comparison = ref<{ materialId: string; title: string; focus?: string; from: Page }>()
+const libraryFolder = ref('')
 const session = ref<Session>()
 const practiceMode = ref<PracticeMode>(localStorage.getItem('practice-mode') === 'simultaneous' ? 'simultaneous' : 'consecutive')
 const switchingMode = ref(false)
@@ -46,7 +49,23 @@ const settingsTab = ref<SettingsTab>(settingsTabs.includes(previousSettingsTab a
 let removeSystemAppearanceListener: (() => void) | undefined
 document.documentElement.classList.toggle('dark', dark.value)
 document.documentElement.dataset.transparency = reduceTransparency.value ? 'reduce' : 'normal'
-const currentPageLabel = computed(() => page.value === 'settings' ? '设置' : navigation.find(item => item.page === page.value)?.label ?? '')
+const currentPageLabel = computed(() => page.value === 'settings' ? '设置' : page.value === 'comparison' ? '练习对比' : navigation.find(item => item.page === page.value)?.label ?? '')
+
+function compare(materialId: string, title: string, focus?: string, folder = '') {
+  if (!materialId || openingStudio.value || importing.value) return
+  comparison.value = { materialId, title, focus, from: page.value }
+  libraryFolder.value = folder
+  navigate('comparison')
+}
+
+function compareSession(current: Session) {
+  compare(current.materialId, current.title, current.id)
+}
+
+function clearDeleted(id: string) {
+  if (session.value?.id === id) session.value = undefined
+  if (comparison.value?.from === 'review' && !session.value) comparison.value.from = 'dashboard'
+}
 
 async function chooseMode(mode: PracticeMode) {
   if (modeDisabled.value || mode === practiceMode.value) return
@@ -65,6 +84,7 @@ async function chooseMode(mode: PracticeMode) {
 function navigate(target: Page) {
   if (studioLocked.value || importing.value || openingStudio.value || switchingMode.value || page.value === target) return
   navigationError.value = ''
+  if (target === 'materials' && page.value !== 'comparison') libraryFolder.value = ''
   if (target === 'studio') void openStudio(session.value)
   else page.value = target
 }
@@ -224,12 +244,16 @@ onBeforeUnmount(() => {
         <p v-if="openingStudio" class="notice-info mx-7 mt-5 lg:mx-10" role="status"><LoaderCircle :size="17" class="mt-0.5 shrink-0 animate-spin" />正在打开练习室…</p>
         <p v-else-if="navigationError" class="notice-error mx-7 mt-5 lg:mx-10" role="alert"><TriangleAlert :size="17" class="mt-0.5 shrink-0" />{{ navigationError }}</p>
         <Dashboard v-if="page === 'dashboard'" :practice-mode="practiceMode" :importing="importing" :import-error="importError" @browse="importMedia()"
-          @practice="openStudio($event)" @review="selectReview" @deleted="session?.id === $event && (session = undefined)" />
-        <MaterialLibrary v-else-if="page === 'materials'" ref="materialLibrary" :practice-mode="practiceMode" @practice="startMaterialPractice" />
+          @practice="openStudio($event)" @review="selectReview" @compare="compareSession" @deleted="clearDeleted" />
+        <MaterialLibrary v-else-if="page === 'materials'" ref="materialLibrary" :initial-folder="libraryFolder" :practice-mode="practiceMode" @practice="startMaterialPractice"
+          @compare="compare($event.id, $event.name, undefined, $event.folderId)" />
+        <PracticeComparison v-else-if="page === 'comparison' && comparison" :material-id="comparison.materialId" :title="comparison.title"
+          :focus="comparison.focus" :practice-mode="practiceMode" :opening="openingStudio" @back="navigate(comparison.from)"
+          @practice="page === 'comparison' && openStudio($event)" @review="selectReview" @deleted="clearDeleted" />
         <Studio v-else-if="page === 'studio' && session" ref="studio" :key="session.id" :session="session" :importing="importing || switchingMode" :import-error="importError"
           @locked="studioLocked = $event" @session="session = $event" @review="navigate('review')" @browse="importMedia()" />
         <Review v-else-if="page === 'review' && session" :key="session.id" :session="session" :practice-mode="practiceMode" :suspended="openingStudio"
-          @profiles="openSettings('profiles')" @asr-settings="openSettings('asr')" @studio="navigate('studio')" @practice="page === 'review' && openStudio($event)" />
+          @profiles="openSettings('profiles')" @asr-settings="openSettings('asr')" @studio="navigate('studio')" @compare="compareSession" @practice="page === 'review' && openStudio($event)" />
         <Settings v-else-if="page === 'settings'" :initial-tab="settingsTab" :appearance="appearance" :reduce-transparency="reduceTransparency" @appearance-change="setAppearance" @transparency-change="setReduceTransparency" @tab-change="rememberSettingsTab" />
         <div v-else class="page-wrap">
           <h1 class="page-title mb-6">{{ page === 'studio' ? practiceLabel[practiceMode] + '练习室' : '双轨复盘' }}</h1>

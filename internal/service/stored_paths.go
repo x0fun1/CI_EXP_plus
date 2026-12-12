@@ -169,10 +169,11 @@ func (w *Workspace) openSessionSource(session model.Session) (*os.File, error) {
 func sessionStoredPath(id, name string) string { return "sessions/" + id + "/" + name }
 
 func recordingStoredPath(sessionID string, sequence int) string {
-	return sessionStoredPath(sessionID, fmt.Sprintf("seg_%03d.wav", sequence))
+	return sessionStoredPath(sessionID, fmt.Sprintf("seg_%03d.mp3", sequence))
 }
 
 const mergedReviewName = "merged_interleaved.wav"
+const mergedMP3Name = "merged_interleaved.mp3"
 
 func (w *Workspace) recordingPath(segment model.Segment) string {
 	path := segment.TargetAudioPath
@@ -194,9 +195,11 @@ func (w *Workspace) resolvedMergedPath(session model.Session) string {
 	if !validID(session.ID) {
 		return ""
 	}
-	expected := w.mergedReviewPath(session.ID)
-	if session.MergedAudioPath == expected || session.MergedAudioPath == sessionStoredPath(session.ID, mergedReviewName) {
-		return expected
+	for _, name := range []string{mergedReviewName, mergedMP3Name} {
+		expected := filepath.Join(w.sessionDir(session.ID), name)
+		if session.MergedAudioPath == expected || session.MergedAudioPath == sessionStoredPath(session.ID, name) {
+			return expected
+		}
 	}
 	return ""
 }
@@ -368,8 +371,12 @@ func normalizeSessionAudioPaths(ctx context.Context, tx *sql.Tx, dataRoots []str
 		return err
 	}
 	for _, item := range paths {
-		if validID(item.id) && isLegacySessionFile(item.path, item.id, mergedReviewName) {
-			if _, err := tx.ExecContext(ctx, `UPDATE sessions SET merged_audio_path=? WHERE id=?`, sessionStoredPath(item.id, mergedReviewName), item.id); err != nil {
+		name := mergedReviewName
+		if filepath.Ext(item.path) == ".mp3" {
+			name = mergedMP3Name
+		}
+		if validID(item.id) && isLegacySessionFile(item.path, item.id, name) {
+			if _, err := tx.ExecContext(ctx, `UPDATE sessions SET merged_audio_path=? WHERE id=?`, sessionStoredPath(item.id, name), item.id); err != nil {
 				return err
 			}
 		}
@@ -391,6 +398,9 @@ func normalizeSessionAudioPaths(ctx context.Context, tx *sql.Tx, dataRoots []str
 			continue
 		}
 		canonical := recordingStoredPath(id, sequence)
+		if strings.EqualFold(filepath.Ext(item.path), ".wav") {
+			canonical = sessionStoredPath(id, fmt.Sprintf("seg_%03d.wav", sequence))
+		}
 		for _, root := range dataRoots {
 			if root != "" {
 				if relative, ok := pathWithin(filepath.Join(root, "sessions", id), item.path); ok && relative != "." {

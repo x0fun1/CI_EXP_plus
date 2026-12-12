@@ -1,12 +1,12 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { Archive, AudioLines, ChevronRight, Clock3, Film, FolderOpen, Layers3, LoaderCircle, Play, Search, Trash2 } from 'lucide-vue-next'
+import { Archive, AudioLines, ChevronRight, Clock3, Columns2, Film, FolderOpen, Layers3, LoaderCircle, Play, Search, Trash2 } from 'lucide-vue-next'
 import { clock, errorText, practiceLabel, services, sessionLabel, type PracticeMode, type SessionSummary } from '../api'
 import ImportZone from '../components/ImportZone.vue'
 import RuntimeErrorNotice from '../components/RuntimeErrorNotice.vue'
 
 defineProps<{ importing: boolean; importError: string; practiceMode: PracticeMode }>()
-const emit = defineEmits<{ browse: []; practice: [session: SessionSummary]; review: [session: SessionSummary]; deleted: [id: string] }>()
+const emit = defineEmits<{ browse: []; practice: [session: SessionSummary]; review: [session: SessionSummary]; compare: [session: SessionSummary]; deleted: [id: string] }>()
 const sessions = ref<SessionSummary[]>([])
 const loading = ref(true)
 const error = ref('')
@@ -15,6 +15,13 @@ const filter = ref('all')
 const deleting = ref<SessionSummary>()
 const pending = ref(false)
 const dialog = ref<HTMLDialogElement>()
+const attempts = computed(() => {
+  const counts = new Map<string, number>()
+  for (const { materialId, segmentCount } of sessions.value) {
+    if (materialId && segmentCount) counts.set(materialId, (counts.get(materialId) ?? 0) + 1)
+  }
+  return counts
+})
 const shown = computed(() => sessions.value.filter(session => {
   const matches = filter.value === 'all' || (filter.value === 'completed' ? session.status === 'completed' : session.status !== 'completed')
   return matches && session.title.toLowerCase().includes(query.value.trim().toLowerCase())
@@ -105,7 +112,10 @@ onMounted(refresh)
               <time :datetime="session.updatedAt">{{ date.format(new Date(session.updatedAt)) }}</time>
             </div>
           </div>
-          <div class="ml-auto flex items-center gap-1.5">
+          <div class="ml-auto flex flex-wrap items-center gap-1.5">
+            <button v-if="(attempts.get(session.materialId) ?? 0) > 1" type="button" class="btn-ghost" @click="emit('compare', session)">
+              <Columns2 :size="15" />对比 {{ attempts.get(session.materialId) }} 次练习
+            </button>
             <button v-if="session.status !== 'completed'" type="button" class="btn" @click="emit('practice', session)">
               <Play :size="14" />{{ session.status === 'draft' ? '开始练习' : '继续练习' }}
             </button>

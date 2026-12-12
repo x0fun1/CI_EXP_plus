@@ -7,6 +7,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"time"
 
 	"ci-trainer/internal/asr"
@@ -23,7 +25,9 @@ const (
 )
 
 type reviewWave struct {
+	ctx        context.Context
 	file       *os.File
+	compressed bool
 	dataOffset int64
 	samples    int64
 }
@@ -34,7 +38,7 @@ type reviewClip struct {
 }
 
 func (wave *reviewWave) clip(start, end int64) (reviewClip, error) {
-	if start < 0 || end <= start || end > wave.samples {
+	if wave.compressed || start < 0 || end <= start || end > wave.samples {
 		return reviewClip{}, errors.New("融合音频中的转写时间范围无效")
 	}
 	return reviewClip{
@@ -83,10 +87,11 @@ func (w *Workspace) cachedReviewAudio(session model.Session, segments []model.Se
 	if path == "" {
 		return nil, errors.New("此练习尚未生成原译融合音频")
 	}
-	wave, err := openReviewWave(path)
+	wave, err := openReviewCache(path, segments[len(segments)-1].MergedTargetEndSample)
 	if err != nil {
 		return nil, err
 	}
+	wave.ctx = w.ctx
 	var start int64
 	for _, segment := range segments {
 		if session.PracticeMode == model.Simultaneous &&
@@ -167,7 +172,24 @@ func (s *ReviewService) mergeAudio(ctx context.Context, session model.Session, s
 		return nil, errors.New("拼接后的音频长度未匹配各片段边界")
 	}
 	session.MergedAudioPath = sessionStoredPath(session.ID, mergedReviewName)
-	if err := s.persistMerge(ctx, session, segments, staged.Name()); err != nil {
+	publishPath := staged.Name()
+	// Keep exact, offline replay for legacy PCM sessions. Newly recorded
+	// sessions only retain MP3; the staging data is removed on every return.
+	if slices.ContainsFunc(segments, func(segment model.Segment) bool {
+		return strings.EqualFold(segment.TargetAudioPath, recordingStoredPath(segment.SessionID, segment.SeqIndex))
+	}) {
+		session.MergedAudioPath = sessionStoredPath(session.ID, mergedMP3Name)
+		publishPath = staged.Name() + ".mp3"
+		defer os.Remove(publishPath)
+		input, err := os.Open(staged.Name())
+		if err != nil {
+			return nil, err
+		}
+		if err := errors.Join(media.EncodeTrack(ctx, publishPath, input), input.Close()); err != nil {
+			return nil, err
+		}
+	}
+	if err := s.persistMerge(ctx, session, segments, publishPath); err != nil {
 		return nil, err
 	}
 	return s.w.cachedReviewAudio(session, segments)
@@ -203,7 +225,7 @@ func (s *ReviewService) persistMerge(ctx context.Context, session model.Session,
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := os.Rename(staged, s.w.mergedReviewPath(session.ID)); err != nil {
+	if err := os.Rename(staged, s.w.resolvedMergedPath(session)); err != nil {
 		return fmt.Errorf("保存原译融合音频: %w", err)
 	}
 	// The cache is reused only when its path and every boundary were committed.

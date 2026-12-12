@@ -1,17 +1,18 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
-import { AudioLines, ChevronDown, ChevronRight, Download, FileText, LoaderCircle, Mic, Pause, Play, RotateCcw, Settings2, Sparkles, TriangleAlert } from 'lucide-vue-next'
-import { clock, errorText, mergeSegment, practiceLabel, services, startReviewProcessing, type AIFeedback, type ASRModelInfo, type LLMProfile, type PracticeMode, type PromptTemplate, type ReviewProgress, type Segment, type Session } from '../api'
+import { AudioLines, Columns2, ChevronDown, ChevronRight, Download, FileText, LoaderCircle, Mic, Pause, Play, RotateCcw, Settings2, Sparkles, TriangleAlert } from 'lucide-vue-next'
+import { clock, errorText, mergeSegment, practiceLabel, services, startReviewProcessing, type ASRModelInfo, type LLMProfile, type PracticeMode, type PromptTemplate, type ReviewProgress, type Segment, type Session } from '../api'
 import RuntimeErrorNotice from '../components/RuntimeErrorNotice.vue'
-import { asrLabel, reviewTrackBounds, reviewTrackKinds, reviewTrackLabel, reviewTrackMediaTime, reviewTrackPosition, reviewTrackText, reviewTrackTranscript, type ReviewTrackKind } from '../review_tracks'
+import { asrLabel, reviewTrackKinds, reviewTrackLabel, reviewTrackText, reviewTrackTranscript } from '../review_tracks'
+import { reportFor } from '../comparison'
+import { useReviewPlayer } from '../review_player'
 import { useVirtualRows } from '../virtual_rows'
 import SimultaneousPlayer from '../components/SimultaneousPlayer.vue'
-import { waitForMedia } from '../playback'
 
 const props = defineProps<{ session: Session; practiceMode: PracticeMode; suspended?: boolean }>()
 const simultaneous = computed(() => props.session.practiceMode === 'simultaneous')
 const syncPlayer = ref<InstanceType<typeof SimultaneousPlayer>>()
-const emit = defineEmits<{ profiles: []; asrSettings: []; studio: []; practice: [session: Session] }>()
+const emit = defineEmits<{ compare: [session: Session]; profiles: []; asrSettings: []; studio: []; practice: [session: Session] }>()
 const segments = shallowRef<Segment[]>([])
 const reviewDuration = computed(() => segments.value.reduce((ms, item) => ms + item.targetDurationMs, 0))
 const segmentKeys = shallowRef<string[]>([])
@@ -36,17 +37,9 @@ const reviewProgress = ref<ReviewProgress>()
 const reviewError = ref('')
 const starting = ref(false)
 const asrModels = ref<ASRModelInfo[]>([])
-const sourcePlayer = ref<HTMLMediaElement>()
-const targetPlayer = ref<HTMLAudioElement>()
-const position = ref(0)
-const track = ref<{ id: string; kind: ReviewTrackKind; index: number; start: number; end: number }>()
-const playing = ref(false)
-const buffering = ref(false)
-const scrubbing = ref(false)
-let sourceURL = ''
+const { sourcePlayer, targetPlayer, position, track, playing, buffering, scrubbing, playTrack,
+  playbackTime, seekTrack, finishScrubbing, stopPlayback: playFullSession } = useReviewPlayer(error, () => syncPlayer.value?.pause())
 let active = true
-let mediaRequest: AbortController | undefined
-let frame = 0
 const unsubscribe: (() => void)[] = []
 let progressEvent = 0
 let progressQuery = 0
@@ -113,18 +106,6 @@ function canAnalyze(segment: Segment) {
 }
 
 const analyzable = computed(() => segments.value.filter(canAnalyze))
-const reportCache = new WeakMap<Segment, AIFeedback | null>()
-function reportFor(segment: Segment) {
-  if (!segment.aiFeedbackJson) return null
-  if (reportCache.has(segment)) return reportCache.get(segment)!
-  let parsed: AIFeedback | null = null
-  try {
-    const report = JSON.parse(segment.aiFeedbackJson) as AIFeedback
-    if (typeof report?.score === 'number' && Array.isArray(report.omissions) && Array.isArray(report.mistranslations) && Array.isArray(report.deliverySuggestions)) parsed = report
-  } catch { /* A corrupt report can be generated again from the transcript. */ }
-  reportCache.set(segment, parsed)
-  return parsed
-}
 
 const { rows: reviewRows, total: reviewHeight } = useVirtualRows(reviewList, () => segmentKeys.value, { size: 250, gap: 16, measure: true, pinned: () => track.value?.id })
 const visibleSegments = computed(() => reviewRows.value.map(row => {
@@ -158,98 +139,10 @@ function upsert(segment: Segment) {
   segments.value = next
 }
 
-function pauseTrack() {
-  sourcePlayer.value?.pause()
-  targetPlayer.value?.pause()
-  playing.value = false
-  cancelAnimationFrame(frame)
-}
-
-function playFullSession() {
-  mediaRequest?.abort()
-  pauseTrack()
-  track.value = undefined
-  buffering.value = false
-}
-
-function playbackTime() {
-  if (!track.value || !playing.value || scrubbing.value) return
-  const element = track.value.kind === 'source' ? sourcePlayer.value : targetPlayer.value
-  if (!element) return
-  position.value = reviewTrackPosition(Math.round(element.currentTime * 1000) - track.value.start, 0, track.value.end - track.value.start)
-  if (element.ended || (track.value.kind === 'source' && element.currentTime * 1000 >= track.value.end)) {
-    pauseTrack()
-    if (track.value.kind === 'source') element.currentTime = Math.min(element.duration, track.value.end / 1000)
-  }
-}
-
-function seekTrack(positionMs: number) {
-  const current = track.value
-  if (!current) return
-  position.value = reviewTrackPosition(positionMs, 0, current.end - current.start)
-  const element = current.kind === 'source' ? sourcePlayer.value : targetPlayer.value
-  if (!element || element.readyState < 1 || buffering.value) return
-  element.currentTime = Math.min(element.duration, reviewTrackMediaTime(position.value, current.start, current.end))
-  playbackTime()
-}
-
-function finishScrubbing() {
-  scrubbing.value = false
-  playbackTime()
-}
-
-function tick() {
-  playbackTime()
-  if (playing.value) frame = requestAnimationFrame(tick)
-}
-
 function togglePlayback() {
   if (!track.value) return
   const index = segmentIndex.get(track.value.id)
   if (index !== undefined) void playTrack(segments.value[index], track.value.kind)
-}
-
-async function playTrack(segment: Segment, kind: ReviewTrackKind) {
-  syncPlayer.value?.pause()
-  const previous = track.value
-  if (previous?.id === segment.id && previous.kind === kind && playing.value) { pauseTrack(); return }
-  mediaRequest?.abort()
-  pauseTrack()
-  scrubbing.value = false
-  error.value = ''
-  const request = new AbortController()
-  mediaRequest = request
-  const isCurrent = () => active && mediaRequest === request && !request.signal.aborted
-  const element = kind === 'source' ? sourcePlayer.value : targetPlayer.value
-  if (!element) return
-  const [start, end] = reviewTrackBounds(segment, kind)
-  const previousPosition = previous?.id === segment.id && previous.kind === kind && position.value < end - start ? reviewTrackPosition(position.value, 0, end - start) : 0
-  track.value = { id: segment.id, kind, index: segment.seqIndex, start, end }
-  position.value = previousPosition
-  buffering.value = true
-  try {
-    const { SessionService, SegmentService } = services()
-    let url = kind === 'source' ? sourceURL || await SessionService.SourceURL(props.session.id) : await SegmentService.RecordingURL(segment.id)
-    if (!isCurrent()) return
-    try { await waitForMedia(element, url, request.signal) }
-    catch (cause) {
-      if (!isCurrent() || kind !== 'source' || url.includes('/media/preview/')) throw cause
-      url = await SessionService.CompatibleSource(props.session.id)
-      if (!isCurrent()) return
-      await waitForMedia(element, url, request.signal)
-    }
-    if (!isCurrent()) return
-    // Only the selected track can publish a successfully loaded source URL.
-    if (kind === 'source') sourceURL = url
-    if (start / 1000 >= element.duration) throw new Error('该片段的起始时间超出当前素材时长。')
-    element.currentTime = Math.min(element.duration, reviewTrackMediaTime(position.value, start, end))
-    await element.play()
-    if (!isCurrent()) return
-    playing.value = true
-    tick()
-  } catch (cause) {
-    if (isCurrent()) error.value = errorText(cause)
-  } finally { if (mediaRequest === request) buffering.value = false }
 }
 
 async function evaluate(segment: Segment, profile: string, template: string) {
@@ -285,7 +178,7 @@ async function analyze(segment?: Segment) {
   } finally { batch.value = undefined }
 }
 
-async function exportReport(kind: 'mp3' | 'wav' | 'md' | 'merged' | 'stereo' | 'split') {
+async function exportReport(kind: 'mp3' | 'md' | 'merged' | 'stereo' | 'split') {
   if (exporting.value) return
   exporting.value = true
   error.value = ''
@@ -322,7 +215,7 @@ function toggleExportMenu(event: MouseEvent) {
   if (!segments.value.length || exporting.value) event.preventDefault()
 }
 
-function exportAudio(kind: 'mp3' | 'wav' | 'stereo' | 'split') {
+function exportAudio(kind: 'mp3' | 'stereo' | 'split') {
   closeExportMenu(true)
   void exportReport(kind)
 }
@@ -374,8 +267,6 @@ onBeforeUnmount(() => {
   active = false
   document.removeEventListener('pointerdown', exportMenuOutside)
   unsubscribe.forEach(off => off())
-  mediaRequest?.abort()
-  pauseTrack()
 })
 </script>
 
@@ -384,6 +275,7 @@ onBeforeUnmount(() => {
     <header class="page-toolbar">
       <div class="min-w-0"><h1 class="type-title">{{ simultaneous ? '同传复盘' : '双轨复盘' }}</h1><p class="type-caption muted mt-2"><span class="max-w-[50vw] truncate align-bottom inline-block" :title="session.title">{{ session.title }}</span><span aria-hidden="true"> · </span>{{ segments.length }} 个片段</p></div>
       <div class="review-actions">
+        <button v-if="session.materialId" type="button" class="btn" :disabled="restarting || suspended || !!batch || !!busy" @click="emit('compare', session)"><Columns2 :size="16" />多次练习对比</button>
         <button v-if="session.status === 'completed'" type="button" class="btn" aria-label="重新练习当前素材" :title="`以${practiceLabel[practiceMode]}模式重新练习`" :disabled="restarting || suspended" :aria-busy="restarting" @click="restartPractice">
           <LoaderCircle v-if="restarting" :size="16" class="animate-spin" /><RotateCcw v-else :size="16" />重新练习{{ session.practiceMode && session.practiceMode !== practiceMode ? ' · ' + practiceLabel[practiceMode] : '' }}
         </button>
@@ -392,17 +284,15 @@ onBeforeUnmount(() => {
           <div class="export-options surface absolute right-0 top-[calc(100%+6px)] z-20 grid min-w-36 gap-1 p-1.5 shadow-lg">
             <template v-if="simultaneous">
               <button class="track-export btn-ghost" type="button" :disabled="!merged || exporting" @click="exportAudio('stereo')">
-                双声道 WAV<small>一个文件，左原文、右译文</small>
+                双声道 MP3<small>一个文件，左原文、右译文</small>
               </button>
               <button class="track-export btn-ghost" type="button" :disabled="!merged || exporting" @click="exportAudio('split')">
-                原文与译文分轨<small>两个同步的单声道 WAV 文件</small>
+                原文与译文分轨<small>两个同步的单声道 MP3 文件</small>
               </button>
               <button class="btn-ghost justify-start" type="button" :disabled="exporting" @click="exportAudio('mp3')">仅译文 MP3</button>
-              <button class="btn-ghost justify-start" type="button" :disabled="exporting" @click="exportAudio('wav')">仅译文 WAV</button>
             </template>
             <template v-else>
               <button class="btn-ghost justify-start" type="button" :disabled="!segments.length || exporting" @click="exportAudio('mp3')">导出 MP3</button>
-              <button class="btn-ghost justify-start" type="button" :disabled="!segments.length || exporting" @click="exportAudio('wav')">导出 WAV</button>
             </template>
           </div>
         </details>

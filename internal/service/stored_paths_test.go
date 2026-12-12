@@ -27,8 +27,9 @@ func TestLegacyStoredPathUpgradePreservesHistoryAndExternalMedia(t *testing.T) {
 	oldMaterial := filepath.Join(legacyRoot, materialDirectory, "旧文件夹", "原声.wav")
 	newMaterial := filepath.Join(lib, "旧文件夹", "原声.wav")
 	external := filepath.Join(parent, "引用的原声.wav")
-	oldRecording := filepath.Join(legacyRoot, filepath.FromSlash(recordingStoredPath(sessionID, 1)))
-	newRecording := filepath.Join(newRoot, filepath.FromSlash(recordingStoredPath(sessionID, 1)))
+	legacyRecording := sessionStoredPath(sessionID, "seg_001.wav")
+	oldRecording := filepath.Join(legacyRoot, filepath.FromSlash(legacyRecording))
+	newRecording := filepath.Join(newRoot, filepath.FromSlash(legacyRecording))
 	oldMerged := filepath.Join(legacyRoot, filepath.FromSlash(sessionStoredPath(sessionID, mergedReviewName)))
 	newMerged := filepath.Join(newRoot, filepath.FromSlash(sessionStoredPath(sessionID, mergedReviewName)))
 	for path, content := range map[string]string{newMaterial: "source", external: "external", newRecording: "recording", newMerged: "merged"} {
@@ -79,7 +80,7 @@ func TestLegacyStoredPathUpgradePreservesHistoryAndExternalMedia(t *testing.T) {
 	assertMaterialPath(externalID, "", external)
 	var source, merged, recording string
 	if err := w.db.QueryRow(`SELECT s.media_path,s.merged_audio_path,g.target_audio_path FROM sessions s JOIN segments g ON g.session_id=s.id WHERE s.id=?`, sessionID).
-		Scan(&source, &merged, &recording); err != nil || source != "" || merged != sessionStoredPath(sessionID, mergedReviewName) || recording != recordingStoredPath(sessionID, 1) {
+		Scan(&source, &merged, &recording); err != nil || source != "" || merged != sessionStoredPath(sessionID, mergedReviewName) || recording != legacyRecording {
 		t.Fatalf("history paths = %q / %q / %q, error = %v", source, merged, recording, err)
 	}
 	studio, segments := NewSessionService(w), NewSegmentService(w)
@@ -149,6 +150,8 @@ func TestPortableRecordingsAndReviewSurviveMovingData(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	assertMP3(t, w, segment.TargetAudioPath)
+	recorded := materialFileBytes(t, segment.TargetAudioPath)
 	movedLibrary := filepath.Join(parent, "素材库迁移")
 	if _, err := NewStorageService(w).ChangeLibraryPath(movedLibrary); err != nil {
 		t.Fatal(err)
@@ -171,7 +174,7 @@ func TestPortableRecordingsAndReviewSurviveMovingData(t *testing.T) {
 	if err := w.db.QueryRow(`SELECT m.stored_path,m.legacy_external_path,s.media_path,g.target_audio_path,s.merged_audio_path
 		FROM sessions s JOIN materials m ON m.id=s.material_id JOIN segments g ON g.session_id=s.id WHERE s.id=?`, session.ID).
 		Scan(&material, &external, &rawSource, &rawRecording, &rawMerged); err != nil || material != session.MaterialID+".wav" || external != "" || rawSource != "" ||
-		rawRecording != recordingStoredPath(session.ID, 1) || rawMerged != sessionStoredPath(session.ID, mergedReviewName) {
+		rawRecording != recordingStoredPath(session.ID, 1) || rawMerged != sessionStoredPath(session.ID, mergedMP3Name) {
 		t.Fatalf("new rows did not store relative paths: %q %q %q %q %q, error = %v", material, external, rawSource, rawRecording, rawMerged, err)
 	}
 	started, resume := make(chan struct{}), make(chan struct{})
@@ -225,19 +228,19 @@ func TestPortableRecordingsAndReviewSurviveMovingData(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertPortableMedia(t, w, "source", session.ID, string(wav))
-	assertPortableMedia(t, w, "recording", segment.ID, string(wav))
+	assertPortableMedia(t, w, "recording", segment.ID, string(recorded))
 	assertRestartCues(t, NewSegmentService(w), session.ID, []int64{70})
 	exports := NewExportService(w)
 	history, tracks, err := exports.material(session.ID)
-	if err != nil || history.MergedAudioPath != w.mergedReviewPath(session.ID) || !strings.HasPrefix(history.MediaPath, newRoot) {
+	if err != nil || history.MergedAudioPath != filepath.Join(w.sessionDir(session.ID), mergedMP3Name) || !strings.HasPrefix(history.MediaPath, newRoot) {
 		t.Fatalf("export did not resolve relocated files: %+v, %v", history, err)
 	}
-	destination := filepath.Join(parent, "relocated review.wav")
+	destination := filepath.Join(parent, "relocated review.mp3")
 	if err := exports.writeMergedAudio(destination, history, tracks); err != nil {
 		t.Fatal(err)
 	}
 	if got := materialFileBytes(t, destination); !bytes.Equal(got, mergedAudio) {
-		t.Fatal("reopening moved workspaces did not preserve the exact merged WAV")
+		t.Fatal("reopening moved workspaces did not preserve the exact merged MP3")
 	}
 	if err := exports.checkDestination(filepath.Join(w.paths.LibraryDir(), "output.wav"), history, tracks); err == nil {
 		t.Fatal("export allowed overwriting an application library directory")

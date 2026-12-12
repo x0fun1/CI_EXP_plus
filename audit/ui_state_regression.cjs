@@ -75,6 +75,7 @@ async (page) => {
         Waveform: async () => Array.from({ length: 4000 }, (_, index) => Math.sin(index)),
       },
       SegmentService: {
+        SetCapturePending: async () => {}, GetRecordingDraft: async () => null,
         ListSegments: async () => mode === 'review' ? [part('a', 1, 0, 4000), part('b', 2, 4000, 8000), part('c', 3, 8000, 12000)] : [],
         GetCuePoints: async () => mode === 'preset' ? [1000, 3000] : [],
         SaveRecording: async (sessionID, start, end, wav) => {

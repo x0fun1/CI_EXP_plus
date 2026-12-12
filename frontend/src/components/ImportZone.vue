@@ -19,7 +19,7 @@ defineEmits<{ browse: [] }>()
     <button type="button" class="btn-primary" :disabled="busy" @click="$emit('browse')">
       <FolderOpen :size="16" />选择文件
     </button>
-    <p class="quiet text-xs">MP3、WAV、M4A、FLAC、MP4、MKV、WebM</p>
+    <p class="quiet text-xs">支持 MP3、WAV、M4A、FLAC、MP4、MOV、MKV、AVI、WebM 等常用格式</p>
   </div>
 </template>
 

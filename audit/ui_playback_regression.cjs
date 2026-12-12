@@ -98,7 +98,7 @@ async (page) => {
           const view = new DataView(bytes.buffer)
           let peak = 0
           for (let i = 44; i < bytes.length; i += 2) peak = Math.max(peak, Math.abs(view.getInt16(i, true)))
-          const ms = view.getUint32(40, true) / 32
+          const ms = view.getUint32(40, true) / 96
           state.saved.push({ start, end, ms, peak, channels: view.getUint16(22, true), rate: view.getUint32(24, true), paused: document.querySelector('audio').paused })
           const item = part('recorded-' + start, recorded.length + 1, start, end, ms)
           recorded.push(item)
@@ -108,7 +108,8 @@ async (page) => {
           return item
         },
         SetCuePoints: async (_id, points) => { state.savedCues = [...points]; return points },
-        SetSimultaneousCapturePending: async value => { state.guard = value },
+        SetCapturePending: async value => { state.guard = value },
+        GetRecordingDraft: async () => null,
         AutoGenerateCuePoints: async () => {
           state.autoCueCalls++
           await new Promise(resolve => setTimeout(resolve, 260))
@@ -390,7 +391,7 @@ async (page) => {
     await phase('准备开始同传').waitFor()
   }
   function validCapture(clip) {
-    assert(clip.rate === 16000 && clip.channels === 1 && clip.peak > 2000, 'Mic signal missing or malformed: ' + JSON.stringify(clip))
+    assert(clip.rate === 48000 && clip.channels === 1 && clip.peak > 2000, 'Mic signal missing or malformed: ' + JSON.stringify(clip))
     assert(clip.start < clip.end && clip.ms >= clip.end - clip.start, 'Recording is shorter than its timeline')
   }
   await check('Global mode survives reload, follows library starts and protects live capture', async () => {
@@ -455,7 +456,7 @@ async (page) => {
     assert((await audioState(2)).paused, 'A segment overlapped full playback')
     await button('暂停同步回听').click()
     await shot('review')
-    for (const name of [/双声道 WAV/, /原文与译文分轨/]) {
+    for (const name of [/双声道 MP3/, /原文与译文分轨/]) {
       await page.locator('.export-menu summary').click()
       if (name.source.includes('双声道')) await shot('exports')
       await page.getByRole('button', { name }).click()

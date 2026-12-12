@@ -40,8 +40,16 @@ func Session(ctx context.Context, q Reader, id string) (model.Session, error) {
 }
 
 func Sessions(ctx context.Context, q Reader) ([]model.SessionSummary, error) {
+	return listSessions(ctx, q, ` ORDER BY s.updated_at DESC,s.rowid DESC`)
+}
+
+func MaterialSessions(ctx context.Context, q Reader, id string) ([]model.SessionSummary, error) {
+	return listSessions(ctx, q, ` WHERE s.material_id=? ORDER BY s.created_at DESC,s.rowid DESC`, id)
+}
+
+func listSessions(ctx context.Context, q Reader, suffix string, args ...any) ([]model.SessionSummary, error) {
 	rows, err := q.QueryContext(ctx, `SELECT `+sessionColumns+`,
-		(SELECT COUNT(*) FROM segments WHERE session_id=s.id)`+sessionTables+` ORDER BY s.updated_at DESC,s.rowid DESC`)
+		(SELECT COUNT(*) FROM segments WHERE session_id=s.id)`+sessionTables+suffix, args...)
 	if err != nil {
 		return nil, err
 	}

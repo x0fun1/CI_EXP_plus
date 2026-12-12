@@ -5,7 +5,8 @@ import WaveSurfer from 'wavesurfer.js'
 import Regions from 'wavesurfer.js/dist/plugins/regions.esm.js'
 import { clock, errorText, mergeSegment, services, type Segment, type Session } from '../api'
 import { boundedPracticeSeek, boundedRecordingEnd, nextCueAfter, normalizeCuePoints } from '../cues'
-import { Microphone, wavBase64 } from '../recorder'
+import { Microphone } from '../recorder'
+import { ConsecutiveCapture } from '../consecutive'
 import { SimultaneousCapture, tailMs } from '../simultaneous'
 import { waveformPeaks } from '../waveform_peaks'
 import RuntimeErrorNotice from '../components/RuntimeErrorNotice.vue'
@@ -82,7 +83,9 @@ let cueMessageTimeout: ReturnType<typeof setTimeout> | undefined
 let cueAnalysisGeneration = 0
 let cueFocusReturn: HTMLElement | null = null
 let fallback = false
-let wav: Blob | undefined
+let take: ConsecutiveCapture | undefined
+const savedMs = ref(0)
+const recovering = ref(false)
 let active = true
 let themeObserver: MutationObserver | undefined
 let sessionFinishing = false
@@ -440,7 +443,7 @@ async function play() {
     await microphone.prepare(denoise.value)
     if (!active) return
     if (simultaneous.value) {
-      await services().SegmentService.SetSimultaneousCapturePending(true)
+      await services().SegmentService.SetCapturePending(true)
       if (!active) return
       audio.playbackRate = 1
       audio.currentTime = segmentStart.value / 1000
@@ -468,7 +471,7 @@ async function play() {
 }
 
 async function releaseCaptureGuard() {
-  await services().SegmentService.SetSimultaneousCapturePending(false)
+  await services().SegmentService.SetCapturePending(false)
   if (closeRequested) window.runtime.Quit()
 }
 
@@ -551,14 +554,20 @@ async function startRecording(requestedEnd: number) {
   try {
     if (beep.value) await microphone.beep()
     if (!active) return
-    microphone.start()
+    await services().SegmentService.SetCapturePending(true)
+    savedMs.value = 0
+    take = new ConsecutiveCapture(microphone, props.session.id, segmentStart.value, segmentEnd)
+    take.record(ms => { savedMs.value = ms }, interruptRecording)
     elapsed.value = 0
     levels.value = Array(29).fill(0)
     began = performance.now()
     lastMeter = began
     phase.value = 'recording'
     startFrames()
+    if (closeRequested) void saveRecording()
   } catch (cause) {
+    await releaseCaptureGuard()
+    microphone.release()
     error.value = errorText(cause)
     audio.currentTime = segmentStart.value / 1000
     position.value = segmentStart.value
@@ -583,25 +592,38 @@ function endOfSource() {
   void startRecording(duration.value)
 }
 
+async function interruptRecording(cause: unknown) {
+  if (phase.value !== 'recording' || !take) return
+  phase.value = 'saving'
+  try { await take.stop() }
+  catch (stopError) { cause = stopError }
+  closeRequested = false
+  error.value = errorText(cause)
+  phase.value = 'unsaved'
+}
+
 async function saveRecording() {
-  if (phase.value !== 'recording' && phase.value !== 'unsaved') return
+  if (!take || (phase.value !== 'recording' && phase.value !== 'unsaved')) return
   phase.value = 'saving'
   error.value = ''
   try {
-    wav ??= await microphone.stop()
-    const segment = await services().SegmentService.SaveRecording(props.session.id, segmentStart.value, segmentEnd, await wavBase64(wav))
-    wav = undefined
+    const segment = await take.finish()
+    await releaseCaptureGuard()
+    take = undefined
     if (!active) return
     if (!segments.value.some(item => item.id === segment.id)) segments.value = mergeSegment(segments.value, segment)
     segmentStart.value = segment.sourceEndMs
+    position.value = segment.sourceEndMs
+    if (player.value && loaded.value) player.value.currentTime = position.value / 1000
     const completed = segment.sourceEndMs >= duration.value
     emit('session', { ...props.session, updatedAt: segment.createdAt, status: completed ? 'completed' : 'practicing' })
     phase.value = completed ? 'completed' : 'paused'
     if (completed) {
       microphone.release()
       emit('review')
-    } else await play()
-  } catch (cause) { if (active) { error.value = errorText(cause); phase.value = 'unsaved' } }
+    } else if (!recovering.value && !closeRequested) await play()
+    recovering.value = false
+  } catch (cause) { if (active) { closeRequested = false; error.value = errorText(cause); phase.value = 'unsaved' } }
 }
 
 async function discardRecording() {
@@ -621,11 +643,20 @@ async function discardRecording() {
     } catch (cause) { error.value = errorText(cause) }
     return
   }
-  wav = undefined
-  microphone.release()
-  phase.value = 'paused'
-  seek(segmentStart.value)
-  error.value = ''
+  if (!take || phase.value !== 'unsaved') return
+  phase.value = 'saving'
+  try {
+    await take.discard()
+    const history = await services().SegmentService.ListSegments(props.session.id)
+    await releaseCaptureGuard()
+    take = undefined
+    recovering.value = false
+    segments.value = history
+    phase.value = latestEnd.value >= duration.value ? 'completed' : 'paused'
+    emit('session', { ...props.session, status: phase.value === 'completed' ? 'completed' : history.length ? 'practicing' : 'draft' })
+    seek(Math.max(segmentStart.value, latestEnd.value))
+    error.value = ''
+  } catch (cause) { error.value = errorText(cause); phase.value = 'unsaved' }
 }
 
 async function finish() {
@@ -668,15 +699,19 @@ function shortcut(event: KeyboardEvent) {
 onMounted(async () => {
   window.addEventListener('keydown', shortcut)
   removeCloseListener = window.runtime.EventsOn('practice:close', () => {
-    if (!active || !simultaneous.value) return
+    if (!active) return
     closeRequested = true
     if (live.value) void stopSimultaneous(false)
+    else if (phase.value === 'recording') void saveRecording()
     else if (phase.value === 'unsaved') error.value = '录音尚未保存。重试保存或放弃未保存的录音后将退出。'
     else if (!locked.value) window.runtime.Quit()
   })
   try {
     const { SegmentService } = services()
-    const [history, points] = await Promise.all([SegmentService.ListSegments(props.session.id), SegmentService.GetCuePoints(props.session.id)])
+    const [history, points, draft] = await Promise.all([
+      SegmentService.ListSegments(props.session.id), SegmentService.GetCuePoints(props.session.id),
+      !simultaneous.value && props.session.status === 'practicing' ? SegmentService.GetRecordingDraft(props.session.id) : null,
+    ])
     if (!active) return
     segments.value = history
     cues.value = normalizeCuePoints(points, duration.value)
@@ -684,6 +719,14 @@ onMounted(async () => {
     segmentStart.value = latestEnd.value
     position.value = latestEnd.value
     if (props.session.status === 'completed') phase.value = 'completed'
+    if (draft) {
+      take = ConsecutiveCapture.recover(microphone, props.session.id, draft)
+      segmentStart.value = draft.start
+      segmentEnd = position.value = draft.end
+      recovering.value = true
+      savedMs.value = draft.samples / 48
+      phase.value = 'unsaved'
+    }
     await loadSource()
   } catch (cause) { if (active) error.value = errorText(cause) }
 })
@@ -776,7 +819,9 @@ onBeforeUnmount(() => {
             <div class="meter-bars" aria-hidden="true"><span v-for="(level, n) in levels" :key="n" :style="{ height: `${4 + 30 * level}px`, opacity: 0.35 + n / levels.length * 0.65 }"></span></div>
             <span class="recording-time number">{{ clock(simultaneous ? position - (segments[0]?.sourceStartMs ?? segmentStart) + (phase === 'tail' ? tailMs - remaining * 1000 : 0) : elapsed, true) }}</span>
           </div>
-          <p v-if="phase !== 'recording'" class="muted type-caption">{{ status.detail }}</p>
+          <p v-if="phase === 'recording'" class="muted type-caption">{{ savedMs ? '已保存至 ' + clock(savedMs) : '每 20 秒自动保存' }}</p>
+          <p v-else-if="recovering && phase === 'unsaved'" class="muted type-caption">发现上次中断的录音，可恢复已保存的 {{ clock(savedMs, true) }}。</p>
+          <p v-else class="muted type-caption">{{ status.detail }}</p>
 
           <div v-if="simultaneous" class="console-actions">
             <button v-if="phase === 'ready' || phase === 'paused'" type="button" class="btn-primary min-h-11" :disabled="!editable"
@@ -801,7 +846,7 @@ onBeforeUnmount(() => {
             <button v-if="phase === 'playing'" type="button" class="btn min-h-11" title="暂停原文播放" @click="pause"><Pause :size="16" />暂停播放</button>
             <button v-if="phase === 'recording'" type="button" class="btn recording-action min-h-11" :aria-label="segmentEnd >= duration ? '保存录音并进入复盘' : '结束本段并播放下一段'" aria-keyshortcuts="Enter" :title="segmentEnd >= duration ? '保存录音并进入复盘（Enter）' : '结束本段录音并播放下一段（Enter）'" @click="saveRecording"><Square :size="15" />{{ segmentEnd >= duration ? '保存录音并进入复盘' : '结束本段并播放下一段' }}<kbd class="key ml-1">Enter</kbd></button>
             <button v-if="phase === 'ready' || phase === 'paused'" type="button" class="btn-primary min-h-11" :title="phase === 'ready' ? '开始交传练习' : '继续播放原文'" :disabled="!editable || cueSaving" @click="play"><Play :size="17" />{{ phase === 'ready' ? '开始练习' : '继续播放' }}</button>
-            <template v-if="phase === 'unsaved'"><button type="button" class="btn-primary" aria-label="重试保存本段录音" title="重试保存本段录音" @click="saveRecording"><RotateCcw :size="15" />重试保存</button><button type="button" class="btn-danger" @click="discardRecording">放弃本段</button></template>
+            <template v-if="phase === 'unsaved'"><button type="button" class="btn-primary" @click="saveRecording"><RotateCcw :size="15" />{{ recovering ? '恢复录音' : '重试保存' }}</button><button type="button" class="btn-danger" @click="discardRecording">放弃本段</button></template>
             <button v-if="phase === 'completed'" type="button" class="btn-primary min-h-11" title="进入双轨复盘" @click="emit('review')">进入复盘<ChevronRight :size="16" /></button>
           </div>
 

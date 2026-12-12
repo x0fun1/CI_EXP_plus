@@ -2,6 +2,8 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import fc from 'fast-check'
 import { mergeSegment } from '../src/api.ts'
+import { alignedRanges, attemptStats, chooseAttempts } from '../src/comparison.ts'
+import { takeWindow } from '../src/recorder.ts'
 import { boundedPracticeSeek, boundedRecordingEnd, nextCueAfter, normalizeCuePoints } from '../src/cues.ts'
 import { allowsMaterialDrop, materialDragType, trashDaysRemaining, trashRetentionDays } from '../src/material_rules.ts'
 import { reviewTrackBounds, reviewTrackKinds, reviewTrackMediaTime, reviewTrackPosition, reviewTrackText, reviewTrackTranscript } from '../src/review_tracks.ts'
@@ -208,3 +210,56 @@ property('review media time stays finite and non-negative on degenerate or non-f
   const mediaTime = reviewTrackMediaTime(requested, start, end)
   assert.ok(Number.isFinite(mediaTime) && mediaTime >= 0)
 })
+
+const intervals = fc.array(fc.tuple(fc.nat(30), fc.integer({ min: 1, max: 70 })), { maxLength: 55 }).map(pairs => {
+  let clock = 0
+  return pairs.map(([gap, length]) => ({ sourceStartMs: clock += gap, sourceEndMs: clock += length }))
+})
+
+property('comparison aligns by the source clock, including disjoint ranges and changed cues', 20261215,
+  fc.tuple(intervals, intervals), ([a, b]) => {
+    const ranges = alignedRanges(a, b)
+    let end = 0
+    for (const range of ranges) {
+      assert.ok(range.start >= end && range.end > range.start)
+      end = range.end
+      assert.ok(range.clips.some(Boolean))
+      for (const [side, list] of [a, b].entries()) {
+        assert.equal(range.clips[side], list.find(s => s.sourceStartMs < range.end && s.sourceEndMs > range.start))
+      }
+    }
+    for (const [side, list] of [a, b].entries()) {
+      for (const item of list) {
+        assert.equal(ranges.filter(r => r.clips[side] === item).reduce((n, r) => n + r.end - r.start, 0), item.sourceEndMs - item.sourceStartMs)
+      }
+    }
+  })
+
+test('attempts prefer the focused mode and exclude drafts and missing scores', () => {
+  const rows = ['draft', 'simultaneous', 'consecutive', 'simultaneous'].map((practiceMode, i) => ({ id: String(i), practiceMode, segmentCount: i }))
+  assert.deepEqual(chooseAttempts(rows), ['3', '1'])
+  assert.deepEqual(chooseAttempts(rows, '2'), ['2', '1'])
+  assert.deepEqual(chooseAttempts(rows.slice(0, 2)), ['1', ''])
+  assert.deepEqual(chooseAttempts([]), ['', ''])
+  const data = [0, 90, -1, 101, null].map(score => ({
+    targetDurationMs: 420, aiFeedbackJson: JSON.stringify({ score, omissions: [], mistranslations: [], deliverySuggestions: [] }),
+  }))
+  data.push({ targetDurationMs: 19, aiFeedbackJson: '{' })
+  assert.deepEqual(attemptStats(data), { duration: 2119, average: 45, scored: 2 })
+  assert.equal(attemptStats(data.slice(2)).average, null)
+})
+
+property('cutting variable microphone blocks into checkpoints preserves every sample exactly once', 20261216,
+  fc.tuple(fc.array(fc.integer({ min: 1, max: 80 }), { maxLength: 32 }), fc.integer({ min: 1, max: 140 })), ([sizes, length]) => {
+    let sample = 0
+    const capture = { sampleRate: 1000, chunks: sizes.map(n => Float32Array.from({ length: n }, () => sample++)) }
+    const joined = []
+    let window
+    while ((window = takeWindow(capture, length))) {
+      assert.equal(window.chunks.reduce((n, block) => n + block.length, 0), length)
+      for (const part of window.chunks) joined.push(...part)
+    }
+    for (const part of capture.chunks) joined.push(...part)
+    assert.equal(joined.length, sample)
+    assert.ok(joined.every((value, i) => value === i))
+  })

@@ -1,8 +1,7 @@
 import { services, type Segment } from './api'
-import { Microphone, renderWAV, wavBase64, type Capture } from './recorder'
+import { checkpointMs, Microphone, renderWAV, wavBase64, type Capture } from './recorder'
 
 export const tailMs = 5000
-const checkpointMs = 20_000
 
 interface RecordingWindow {
   start: number

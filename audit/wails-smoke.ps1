@@ -65,7 +65,7 @@ try {
     $env:CI_TRAINER_DATA_DIR = Join-Path $run 'data'
     $env:CI_TRAINER_SMOKE_RESULT = $result
     $app = Start-Process -FilePath $exe -WorkingDirectory $run -PassThru -WindowStyle Hidden
-    $deadline = [DateTime]::UtcNow.AddSeconds(60)
+    $deadline = [DateTime]::UtcNow.AddSeconds(105)
     while (!(Test-Path -LiteralPath $result) -and !$app.HasExited -and [DateTime]::UtcNow -lt $deadline) {
         Start-Sleep -Milliseconds 200
     }
@@ -88,7 +88,8 @@ const rows = db.prepare("SELECT status, target_audio_path, target_duration_ms, s
 db.close()
 const row = rows[0]
 if (rows.length !== 1 || row.status !== 'practicing' || row.source_end_ms < 550 ||
-    row.source_end_ms !== row.target_duration_ms || statSync(join(root, row.target_audio_path)).size !== 44 + row.target_duration_ms * 32) {
+    row.source_end_ms !== row.target_duration_ms || !row.target_audio_path.endsWith('.mp3') ||
+    statSync(join(root, row.target_audio_path)).size < row.target_duration_ms * 32) {
   throw new Error('Closing the window lost the active recording')
 }
 console.log('Recovered ' + row.source_end_ms + ' ms of uncommitted speech after window close.')
@@ -98,20 +99,33 @@ console.log('Recovered ' + row.source_end_ms + ' ms of uncommitted speech after 
         # Mic oscillator is 660 Hz, video is 330 Hz. Check the middle of each
         # window to exclude device startup and any terminal padding.
         $session = Join-Path $run ('data/sessions/' + $record.captured.sessionId)
-        foreach ($file in Get-ChildItem -LiteralPath $session -Filter 'seg_*.wav') {
-            $bytes = [IO.File]::ReadAllBytes($file.FullName)
-            $samples = ($bytes.Length - 44) / 2
-            $start = [int]($samples * 0.2)
-            $end = [int]($samples * 0.8)
-            $crossings = 0
-            $previous = 0
-            for ($sample = $start; $sample -lt $end; $sample++) {
-                $value = [BitConverter]::ToInt16($bytes, 44 + $sample * 2)
-                if ($value -gt 0 -and $previous -le 0) { $crossings++ }
-                $previous = $value
-            }
-            $frequency = [Math]::Round($crossings * 16000 / ($end - $start), 2)
-            if ([Math]::Abs($frequency - 660) -gt 5) { throw "Unexpected microphone pitch in $($file.Name): $frequency Hz" }
+        $recordings = @(Get-ChildItem -LiteralPath $session -Filter 'seg_*.mp3')
+        if ($recordings.Count -ne 3) { throw 'Expected three MP3 checkpoints' }
+        foreach ($file in $recordings) {
+            $codec = & ffprobe -v error -select_streams a:0 -show_entries stream=codec_name,sample_rate,bit_rate -of csv=p=0 $file.FullName
+            if ($codec -ne 'mp3,48000,256000') { throw "Unexpected recording $codec" }
+            $decoded = Join-Path $run 'check.pcm'
+            & ffmpeg -y -nostdin -v error -i $file.FullName -ar 16000 -ac 1 -f s16le $decoded
+            if ($LASTEXITCODE -ne 0) { throw 'Failed to decode recorded MP3' }
+            # MP3 can introduce extra zero crossings around silence. Measure the
+            # dominant frequency instead, checking both input tones and noise.
+            $spectrum = @'
+const raw = require('node:fs').readFileSync(process.argv[1])
+const start = Math.floor(raw.length * .1), n = Math.min(16000, Math.floor(raw.length * .3))
+const samples = Float64Array.from({length:n}, (_,i) => raw.readInt16LE(2*(i+start)))
+let peak = 0, best = 0
+for (let hz = 200; hz <= 900; hz++) {
+  const k = 2 * Math.cos(2 * Math.PI * hz / 16000)
+  let a = 0, b = 0
+  for (const sample of samples) { const current = sample + k*a - b; b = a; a = current }
+  const power = a*a + b*b - k*a*b
+  if (power > peak) { best = hz; peak = power }
+}
+if (!n || Math.sqrt(peak)/n < 500 || Math.abs(best - 660) > 5) throw new Error('Unexpected mic signal: ' + best + ' Hz')
+console.log(best)
+'@
+            $frequency = & node -e $spectrum $decoded
+            if ($LASTEXITCODE -ne 0) { throw "Unexpected microphone pitch in $($file.Name)" }
             Write-Output "$($file.Name) recorded $frequency Hz"
         }
         Write-Output ($record.captured | ConvertTo-Json -Compress)

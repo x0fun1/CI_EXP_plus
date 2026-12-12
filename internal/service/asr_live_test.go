@@ -116,7 +116,7 @@ func TestLiveASRReview(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	output := filepath.Join(t.TempDir(), "原译融合.wav")
+	output := filepath.Join(t.TempDir(), "原译融合.mp3")
 	if err := exporter.writeMergedAudio(output, finished, cuts); err != nil {
 		t.Fatal(err)
 	}
@@ -126,7 +126,7 @@ func TestLiveASRReview(t *testing.T) {
 	}
 	cache, err := os.ReadFile(merged)
 	if err != nil || !bytes.Equal(cache, exported) {
-		t.Fatalf("export did not copy the cached WAV verbatim: %v", err)
+		t.Fatalf("export did not copy the cached MP3 verbatim: %v", err)
 	}
 	if err := w.models.SetActiveASRModel(senseVoiceID); err != nil {
 		t.Fatal(err)

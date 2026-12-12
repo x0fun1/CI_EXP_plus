@@ -88,18 +88,26 @@ func (w *Workspace) mediaHandler(token, host string) http.Handler {
 
 func mediaMIME(ext string) string {
 	switch strings.ToLower(ext) {
-	case ".m4a":
+	case ".mp3", ".mp2":
+		return "audio/mpeg"
+	case ".m4a", ".m4b":
 		return "audio/mp4"
+	case ".m4v", ".mp4":
+		return "video/mp4"
+	case ".oga", ".ogg", ".opus":
+		return "audio/ogg"
+	case ".aac":
+		return "audio/aac"
+	case ".weba":
+		return "audio/webm"
 	case ".mkv":
 		return "video/x-matroska"
 	case ".flac":
 		return "audio/flac"
-	case ".wav":
+	case ".wav", ".wave":
 		return "audio/wav"
 	case ".webm":
 		return "video/webm"
-	case ".opus":
-		return "audio/ogg"
 	}
 	if mimeType := mime.TypeByExtension(ext); mimeType != "" {
 		return mimeType

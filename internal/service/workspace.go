@@ -22,17 +22,17 @@ import (
 
 // Workspace owns the database and the files managed by one application instance.
 type Workspace struct {
-	root              string
-	paths             *config.Paths
-	db                *sql.DB
-	ctx               context.Context
-	wails             context.Context
-	cancel            context.CancelFunc
-	files             sync.Mutex
-	libraryUsage      libraryUsage // guarded by files
-	libraryRead       sync.RWMutex
-	libraryMigrating  atomic.Bool
-	simCapturePending atomic.Bool
+	root             string
+	paths            *config.Paths
+	db               *sql.DB
+	ctx              context.Context
+	wails            context.Context
+	cancel           context.CancelFunc
+	files            sync.Mutex
+	libraryUsage     libraryUsage // guarded by files
+	libraryRead      sync.RWMutex
+	libraryMigrating atomic.Bool
+	capturePending   atomic.Bool
 
 	startup      sync.Mutex
 	trashCleanup sync.WaitGroup
@@ -111,12 +111,12 @@ func (w *Workspace) DataDir() string                                { return w.p
 func (w *Workspace) IsLibraryMigrating() bool                       { return w.libraryMigrating.Load() }
 
 // A normal window close must wait for the unsaved part of the current
-// simultaneous recording. The renderer retries Quit after the WAV commit.
+// recording in either mode. The renderer retries Quit after the MP3 commit.
 func (w *Workspace) BeforeClose(ctx context.Context) bool {
 	if w.IsLibraryMigrating() {
 		return true
 	}
-	if w.simCapturePending.Load() {
+	if w.capturePending.Load() {
 		runtime.EventsEmit(ctx, "practice:close")
 		return true
 	}

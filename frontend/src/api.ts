@@ -19,6 +19,7 @@ export interface Session {
 }
 
 export interface SessionSummary extends Session { segmentCount: number }
+export interface RecordingDraft { id: string; start: number; end: number; parts: number; samples: number }
 
 export interface Material {
   id: string
@@ -182,6 +183,7 @@ interface Services {
     RestartPracticeInMode(sessionID: string, mode: PracticeMode): Promise<Session>
     SetDraftPracticeMode(sessionID: string, mode: PracticeMode): Promise<Session>
     ListSessions(): Promise<SessionSummary[]>
+    ListMaterialSessions(materialID: string): Promise<SessionSummary[]>
     DeleteSession(id: string): Promise<void>
     FinishSession(id: string): Promise<Session>
     Waveform(id: string): Promise<number[]>
@@ -228,7 +230,11 @@ interface Services {
     CancelAutoMarkCuePoints(sessionID: string): Promise<void>
     SaveRecording(sessionID: string, start: number, end: number, wav: string): Promise<Segment>
     SaveSimultaneousRecording(sessionID: string, start: number, end: number, wav: string): Promise<Segment>
-    SetSimultaneousCapturePending(pending: boolean): Promise<void>
+    SetCapturePending(pending: boolean): Promise<void>
+    GetRecordingDraft(sessionID: string): Promise<RecordingDraft | null>
+    AppendRecordingPart(sessionID: string, id: string, start: number, end: number, part: number, wav: string): Promise<void>
+    FinishRecordingParts(sessionID: string, id: string, parts: number): Promise<Segment>
+    DiscardRecordingParts(sessionID: string, id: string): Promise<void>
     RecordingURL(id: string): Promise<string>
   }
   ASRModelManager: {
@@ -264,7 +270,7 @@ interface Services {
     AnalyzeSegment(segmentID: string, profileID: string, templateID: string): Promise<Segment>
   }
   ExportService: {
-    ExportAudio(sessionID: string, format: 'mp3' | 'wav'): Promise<string>
+    ExportAudio(sessionID: string, format: 'mp3'): Promise<string>
     ExportMarkdown(sessionID: string): Promise<string>
     ExportMergedAudio(sessionID: string): Promise<string>
     ExportSimultaneousAudio(sessionID: string, layout: 'stereo' | 'split'): Promise<string>
