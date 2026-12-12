@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { Archive, ArrowDownAZ, ArrowUpAZ, AudioLines, Check, ChevronRight, CircleCheck, Clock3, Film, Folder, FolderInput, FolderOpen, FolderPlus, LibraryBig, LoaderCircle, Pencil, Play, RotateCcw, Trash2, Upload, X } from 'lucide-vue-next'
-import { clock, errorText, formatBytes, services, type Material, type MaterialFolder, type MaterialListing, type MaterialTrash, type Session } from '../api'
+import { clock, errorText, formatBytes, services, type Material, type MaterialFolder, type MaterialListing, type MaterialTrash, type PracticeMode, type Session } from '../api'
 import { allowsMaterialDrop, materialDragType, trashDaysRemaining, trashRetentionDays } from '../material_rules'
 import { useVirtualRows } from '../virtual_rows'
 import RuntimeErrorNotice from '../components/RuntimeErrorNotice.vue'
 
+const props = defineProps<{ practiceMode: PracticeMode }>()
 const emit = defineEmits<{ practice: [session: Session] }>()
 const listing = shallowRef<MaterialListing>({ folder: null, folders: [], materials: [], trashCount: 0 })
 const folderTree = shallowRef<MaterialFolder[]>([])
@@ -291,7 +292,7 @@ defineExpose({ importFiles })
 
 function practice(material: Material) {
   return run('正在打开练习室…', async () => {
-    const session = await services().SessionService.CreateSessionFromMaterial(material.id)
+    const session = await services().SessionService.CreateSessionFromMaterialInMode(material.id, props.practiceMode)
     if (mounted) emit('practice', session)
   })
 }

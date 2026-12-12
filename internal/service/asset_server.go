@@ -46,6 +46,9 @@ func (w *Workspace) mediaHandler(token, host string) http.Handler {
 		}
 		var file *os.File
 		switch kind {
+		case "sim-stereo", "sim-source", "sim-target":
+			w.serveSimultaneous(res, req, id, strings.TrimPrefix(kind, "sim-"))
+			return
 		case "source", "preview":
 			session, err := db.Session(req.Context(), w.db, id)
 			if err == nil {

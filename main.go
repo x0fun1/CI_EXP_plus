@@ -3,7 +3,6 @@ package main
 import (
 	"ci-trainer/internal/asr"
 	"ci-trainer/internal/service"
-	"context"
 	"embed"
 	"fmt"
 	"io/fs"
@@ -50,14 +49,14 @@ func run() error {
 		return fmt.Errorf("启动本地媒体服务: %w", err)
 	}
 	return wails.Run(&options.App{
-		Title: "交传练习室", Width: 1280, Height: 880, MinWidth: 860, MinHeight: 660,
+		Title: "口译练习室", Width: 1280, Height: 880, MinWidth: 860, MinHeight: 660,
 		BackgroundColour: options.NewRGB(2, 6, 23), AssetServer: &assetserver.Options{Assets: assets},
 		DragAndDrop:        &options.DragAndDrop{EnableFileDrop: true},
 		SingleInstanceLock: &options.SingleInstanceLock{UniqueId: "B75D98DC-E3A5-4393-BD6B-C27E25E01170"},
 		Windows: &windows.Options{Theme: windows.Dark,
 			WebviewUserDataPath: filepath.Join(workspace.DataDir(), "webview")},
 		OnStartup:     workspace.Start,
-		OnBeforeClose: func(context.Context) bool { return workspace.IsLibraryMigrating() },
+		OnBeforeClose: workspace.BeforeClose,
 		Bind: []any{
 			service.NewSessionService(workspace), service.NewMaterialService(workspace), service.NewSegmentService(workspace), service.NewConfigService(workspace),
 			service.NewLLMService(workspace), service.NewExportService(workspace),

@@ -60,8 +60,9 @@ async (page) => {
     window.go = { service: {
       SessionService: {
         ListSessions: async () => [old],
+        CancelWaveform: async () => {},
         PickMedia: async () => 'synthetic-new.wav',
-        CreateSession: async () => {
+        CreateSessionInMode: async () => {
           state.startingImport = true
           return new Promise(resolve => { state.finishImport = () => resolve(next) })
         },

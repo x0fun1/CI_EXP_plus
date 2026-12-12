@@ -63,6 +63,13 @@ func validateReviewTimeline(session model.Session, segments []model.Segment) err
 		if segment.SourceStartMs < previousEnd {
 			return fmt.Errorf("片段 %d 与前一段的原文时间范围重叠", segment.SeqIndex)
 		}
+		if session.PracticeMode == model.Simultaneous {
+			tail := segment.TargetDurationMs - (segment.SourceEndMs - segment.SourceStartMs)
+			if (previousSequence > 0 && segment.SourceStartMs != previousEnd) ||
+				tail < 0 || (tail > 0 && (segment.SourceEndMs != session.DurationMs || tail > maxInterpretationTailMs)) {
+				return fmt.Errorf("同传片段 %d 与原文时间轴不一致", segment.SeqIndex)
+			}
+		}
 		previousSequence, previousEnd = segment.SeqIndex, segment.SourceEndMs
 	}
 	return nil
@@ -82,6 +89,12 @@ func (w *Workspace) cachedReviewAudio(session model.Session, segments []model.Se
 	}
 	var start int64
 	for _, segment := range segments {
+		if session.PracticeMode == model.Simultaneous &&
+			(segment.MergedSourceEndSample-start != (segment.SourceEndMs-segment.SourceStartMs)*reviewSamplesPerMs ||
+				segment.MergedTargetEndSample-segment.MergedSourceEndSample != segment.TargetDurationMs*reviewSamplesPerMs) {
+			wave.file.Close()
+			return nil, errors.New("同传录音与原文的采样位置不一致")
+		}
 		// Older exports may contain shortened source cuts. Their measured sample
 		// boundaries are still safe to use without needing the original media.
 		if segment.MergedSourceEndSample <= start || segment.MergedTargetEndSample <= segment.MergedSourceEndSample ||
@@ -161,6 +174,13 @@ func (s *ReviewService) mergeAudio(ctx context.Context, session model.Session, s
 }
 
 func (s *ReviewService) persistMerge(ctx context.Context, session model.Session, segments []model.Segment, staged string) error {
+	if session.PracticeMode == model.Simultaneous {
+		for _, segment := range segments {
+			if segment.MergedTargetEndSample-segment.MergedSourceEndSample != segment.TargetDurationMs*reviewSamplesPerMs {
+				return fmt.Errorf("同传片段 %d 的录音长度与保存时不一致", segment.SeqIndex)
+			}
+		}
+	}
 	tx, err := s.w.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err

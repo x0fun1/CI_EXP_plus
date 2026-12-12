@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { AudioWaveform, ChartNoAxesCombined, ChevronRight, House, LibraryBig, LoaderCircle, Mic, Moon, Settings2, Sun, TriangleAlert } from 'lucide-vue-next'
-import { cancelReviewBeforePractice, errorText, services, sessionLabel, type Session } from './api'
+import { cancelReviewBeforePractice, errorText, practiceLabel, services, sessionLabel, type PracticeMode, type Session } from './api'
 import Dashboard from './pages/Dashboard.vue'
 import MaterialLibrary from './pages/MaterialLibrary.vue'
 import Studio from './pages/Studio.vue'
@@ -28,6 +28,12 @@ const transparencyQuerySupported = window.matchMedia?.('(prefers-reduced-transpa
 const reduceTransparency = ref(transparencyPreference === 'true' || (transparencyPreference !== 'false' && !transparencyQuerySupported))
 const page = ref<Page>('dashboard')
 const session = ref<Session>()
+const practiceMode = ref<PracticeMode>(localStorage.getItem('practice-mode') === 'simultaneous' ? 'simultaneous' : 'consecutive')
+const switchingMode = ref(false)
+const studio = ref<InstanceType<typeof Studio>>()
+const currentDraft = computed(() => page.value === 'studio' && session.value?.status === 'draft')
+const modeDisabled = computed(() => studioLocked.value || importing.value || openingStudio.value || switchingMode.value ||
+  (currentDraft.value && !studio.value?.canChangeMode))
 const materialLibrary = ref<{ importFiles(paths: string[]): Promise<void> } | null>(null)
 const studioLocked = ref(false)
 const openingStudio = ref(false)
@@ -42,8 +48,22 @@ document.documentElement.classList.toggle('dark', dark.value)
 document.documentElement.dataset.transparency = reduceTransparency.value ? 'reduce' : 'normal'
 const currentPageLabel = computed(() => page.value === 'settings' ? '设置' : navigation.find(item => item.page === page.value)?.label ?? '')
 
+async function chooseMode(mode: PracticeMode) {
+  if (modeDisabled.value || mode === practiceMode.value) return
+  navigationError.value = ''
+  switchingMode.value = true
+  try {
+    if (currentDraft.value && session.value) {
+      session.value = await services().SessionService.SetDraftPracticeMode(session.value.id, mode)
+    }
+    practiceMode.value = mode
+    localStorage.setItem('practice-mode', mode)
+  } catch (cause) { navigationError.value = errorText(cause) }
+  finally { switchingMode.value = false }
+}
+
 function navigate(target: Page) {
-  if (studioLocked.value || importing.value || openingStudio.value || page.value === target) return
+  if (studioLocked.value || importing.value || openingStudio.value || switchingMode.value || page.value === target) return
   navigationError.value = ''
   if (target === 'studio') void openStudio(session.value)
   else page.value = target
@@ -57,6 +77,9 @@ async function openStudio(current?: Session) {
     // Suspend automatic review starts before canceling the backend job.
     await nextTick()
     await cancelReviewBeforePractice()
+    if (current?.status === 'draft' && (current.practiceMode ?? 'consecutive') !== practiceMode.value) {
+      current = await services().SessionService.SetDraftPracticeMode(current.id, practiceMode.value)
+    }
     session.value = current
     page.value = 'studio'
   } catch (cause) { navigationError.value = errorText(cause) }
@@ -112,12 +135,12 @@ function setReduceTransparency(value: boolean) {
 }
 
 async function importMedia(path?: string) {
-  if (importing.value || studioLocked.value || openingStudio.value) return
+  if (importing.value || studioLocked.value || openingStudio.value || switchingMode.value) return
   importing.value = true
   importError.value = ''
   try {
     const source = path ?? await services().SessionService.PickMedia()
-    if (source) await openStudio(await services().SessionService.CreateSession(source))
+    if (source) await openStudio(await services().SessionService.CreateSessionInMode(source, practiceMode.value))
   } catch (cause) { importError.value = errorText(cause) }
   finally { importing.value = false }
 }
@@ -153,7 +176,7 @@ onBeforeUnmount(() => {
 <template>
   <div class="app-frame grid h-dvh overflow-hidden">
     <aside class="app-sidebar functional-sidebar divider flex min-h-0 flex-col border-r">
-      <div class="app-brand flex h-[var(--toolbar-height)] w-full shrink-0 items-center justify-center" title="交传练习室">
+      <div class="app-brand flex h-[var(--toolbar-height)] w-full shrink-0 items-center justify-center" title="口译练习室">
         <div class="flex h-9 w-9 items-center justify-center rounded-[11px] bg-[rgb(var(--accent-solid))] text-white shadow-sm"><AudioWaveform :size="22" :stroke-width="1.9" /></div>
       </div>
       <nav aria-label="主导航" class="app-primary-navigation grid gap-1.5">
@@ -179,30 +202,38 @@ onBeforeUnmount(() => {
           <template v-if="session && (page === 'studio' || page === 'review')">
             <ChevronRight :size="14" class="quiet shrink-0" />
             <span class="truncate font-semibold" :title="session.title">{{ session.title }}</span>
-            <span class="pill hidden sm:inline-flex" :class="session.status === 'completed' ? 'pill-green' : 'pill-indigo'">{{ sessionLabel[session.status] }}</span>
+            <span class="pill hidden sm:inline-flex" :class="session.status === 'completed' ? 'pill-green' : 'pill-indigo'">{{ practiceLabel[session.practiceMode] }} · {{ page === 'studio' && session.practiceMode === 'simultaneous' && studioLocked ? '练习中' : sessionLabel[session.status] }}</span>
           </template>
         </div>
         <div class="toolbar-actions shrink-0">
           <button v-if="page === 'studio' && session" type="button" class="btn-ghost" :disabled="studioLocked" @click="navigate('review')">
             <ChartNoAxesCombined :size="16" aria-hidden="true" />进入复盘
           </button>
+          <span class="muted hidden sm:inline">{{ session && (page === 'review' || (page === 'studio' && !currentDraft)) ? '新练习' : '练习模式' }}</span>
+          <div class="practice-switch" role="group" aria-label="练习模式">
+            <button v-for="choice in (['consecutive', 'simultaneous'] as const)" :key="choice" type="button"
+              :aria-pressed="practiceMode === choice" :disabled="modeDisabled"
+              :title="choice === 'simultaneous' ? '同声传译 · 边听边录' : '交替传译 · 分段听译'" @click="chooseMode(choice)">
+              {{ practiceLabel[choice] }}
+            </button>
+          </div>
         </div>
       </header>
 
       <main :key="page" class="min-w-0 overflow-y-auto">
         <p v-if="openingStudio" class="notice-info mx-7 mt-5 lg:mx-10" role="status"><LoaderCircle :size="17" class="mt-0.5 shrink-0 animate-spin" />正在打开练习室…</p>
         <p v-else-if="navigationError" class="notice-error mx-7 mt-5 lg:mx-10" role="alert"><TriangleAlert :size="17" class="mt-0.5 shrink-0" />{{ navigationError }}</p>
-        <Dashboard v-if="page === 'dashboard'" :importing="importing" :import-error="importError" @browse="importMedia()"
+        <Dashboard v-if="page === 'dashboard'" :practice-mode="practiceMode" :importing="importing" :import-error="importError" @browse="importMedia()"
           @practice="openStudio($event)" @review="selectReview" @deleted="session?.id === $event && (session = undefined)" />
-        <MaterialLibrary v-else-if="page === 'materials'" ref="materialLibrary" @practice="startMaterialPractice" />
-        <Studio v-else-if="page === 'studio' && session" :key="session.id" :session="session" :importing="importing" :import-error="importError"
+        <MaterialLibrary v-else-if="page === 'materials'" ref="materialLibrary" :practice-mode="practiceMode" @practice="startMaterialPractice" />
+        <Studio v-else-if="page === 'studio' && session" ref="studio" :key="session.id" :session="session" :importing="importing || switchingMode" :import-error="importError"
           @locked="studioLocked = $event" @session="session = $event" @review="navigate('review')" @browse="importMedia()" />
-        <Review v-else-if="page === 'review' && session" :key="session.id" :session="session" :suspended="openingStudio"
+        <Review v-else-if="page === 'review' && session" :key="session.id" :session="session" :practice-mode="practiceMode" :suspended="openingStudio"
           @profiles="openSettings('profiles')" @asr-settings="openSettings('asr')" @studio="navigate('studio')" @practice="page === 'review' && openStudio($event)" />
         <Settings v-else-if="page === 'settings'" :initial-tab="settingsTab" :appearance="appearance" :reduce-transparency="reduceTransparency" @appearance-change="setAppearance" @transparency-change="setReduceTransparency" @tab-change="rememberSettingsTab" />
         <div v-else class="page-wrap">
-          <h1 class="page-title mb-6">{{ page === 'studio' ? '交传练习室' : '双轨复盘' }}</h1>
-          <ImportZone v-if="page === 'studio'" :busy="importing" @browse="importMedia()" />
+          <h1 class="page-title mb-6">{{ page === 'studio' ? practiceLabel[practiceMode] + '练习室' : '双轨复盘' }}</h1>
+          <ImportZone v-if="page === 'studio'" :practice-mode="practiceMode" :busy="importing" @browse="importMedia()" />
           <div v-else class="surface flex flex-col items-start gap-4 p-7">
             <p class="muted">从工作台选择一场有录音的练习，即可逐段回听。</p>
             <button type="button" class="btn-primary" @click="navigate('dashboard')">返回工作台</button>
@@ -215,6 +246,12 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.practice-switch { display: inline-flex; gap: 2px; padding: 3px; border: 1px solid rgb(var(--separator)); background: rgb(var(--raised)); border-radius: 11px; }
+.practice-switch button { min-height: 32px; min-width: 62px; padding: 4px 12px; border-radius: 8px; color: rgb(var(--text-secondary)); font-weight: 500; transition: background-color .14s, color .14s; }
+.practice-switch button[aria-pressed="true"] { background: rgb(var(--bg-elevated)); color: rgb(var(--accent-text)); font-weight: 600; box-shadow: 0 1px 4px rgb(var(--shadow) / .14); }
+.practice-switch button:not(:disabled):hover { color: rgb(var(--accent-text)); }
+.practice-switch button:disabled[aria-pressed="true"] { opacity: 1; }
+@media (max-width: 639px) { .practice-switch button { min-width: 46px; padding-inline: 6px; } .toolbar-actions .btn-ghost { padding-inline: 5px; } }
 .nav-item { display: flex; min-height: 42px; width: 100%; align-items: center; justify-content: flex-start; gap: 11px; border-radius: 12px; padding: 11px 13px; color: rgb(var(--text-secondary)); font-size: var(--type-meta); font-weight: 500; text-align: left; }
 .nav-item:not(:disabled):not([aria-current='page']):hover { color: rgb(var(--text)); background: rgb(var(--raised)); }
 .nav-item[aria-current='page'] { color: rgb(var(--accent-text)); background: rgb(var(--accent) / .12); }

@@ -1,14 +1,19 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
 import { AudioLines, ChevronDown, ChevronRight, Download, FileText, LoaderCircle, Mic, Pause, Play, RotateCcw, Settings2, Sparkles, TriangleAlert } from 'lucide-vue-next'
-import { clock, errorText, mergeSegment, services, startReviewProcessing, type AIFeedback, type ASRModelInfo, type LLMProfile, type PromptTemplate, type ReviewProgress, type Segment, type Session } from '../api'
+import { clock, errorText, mergeSegment, practiceLabel, services, startReviewProcessing, type AIFeedback, type ASRModelInfo, type LLMProfile, type PracticeMode, type PromptTemplate, type ReviewProgress, type Segment, type Session } from '../api'
 import RuntimeErrorNotice from '../components/RuntimeErrorNotice.vue'
 import { asrLabel, reviewTrackBounds, reviewTrackKinds, reviewTrackLabel, reviewTrackMediaTime, reviewTrackPosition, reviewTrackText, reviewTrackTranscript, type ReviewTrackKind } from '../review_tracks'
 import { useVirtualRows } from '../virtual_rows'
+import SimultaneousPlayer from '../components/SimultaneousPlayer.vue'
+import { waitForMedia } from '../playback'
 
-const props = defineProps<{ session: Session; suspended?: boolean }>()
+const props = defineProps<{ session: Session; practiceMode: PracticeMode; suspended?: boolean }>()
+const simultaneous = computed(() => props.session.practiceMode === 'simultaneous')
+const syncPlayer = ref<InstanceType<typeof SimultaneousPlayer>>()
 const emit = defineEmits<{ profiles: []; asrSettings: []; studio: []; practice: [session: Session] }>()
 const segments = shallowRef<Segment[]>([])
+const reviewDuration = computed(() => segments.value.reduce((ms, item) => ms + item.targetDurationMs, 0))
 const segmentKeys = shallowRef<string[]>([])
 const segmentIndex = new Map<string, number>()
 const expanded = ref(new Set<string>())
@@ -58,13 +63,13 @@ const rerun = computed(() => stage.value === 'completed' || stage.value === 'err
 const progressText = computed(() => {
   const model = reviewProgress.value?.modelName || '当前模型'
   switch (stage.value) {
-    case 'merging_audio': return '正在生成原译交错融合音频…'
-    case 'transcribing': return `正在使用 ${model} 统一识别文本…`
+    case 'merging_audio': return simultaneous.value ? '正在对齐原文与译文…' : '正在生成原译交错融合音频…'
+    case 'transcribing': return `正在使用 ${model} 分别识别原文和译文…`
     case 'awaiting_model': return activeModel.value ? `已启用 ${activeModel.value.name}，可以开始识别。` : hasInstalledModel.value ? '请选择一个语音识别模型。' : '尚未安装语音识别模型。'
     case 'completed': return `${model} 已完成识别。`
     case 'canceled': return '识别已取消，可以重新开始。'
     case 'error': return '识别未完成。'
-    default: return starting.value ? '正在准备复盘…' : merged.value ? '融合音频已就绪，可以开始识别。' : '从原译融合音频生成文稿。'
+    default: return starting.value ? '正在准备复盘…' : merged.value ? '音频已就绪，可以开始识别。' : '从原文和译文生成文稿。'
   }
 })
 
@@ -160,6 +165,13 @@ function pauseTrack() {
   cancelAnimationFrame(frame)
 }
 
+function playFullSession() {
+  mediaRequest?.abort()
+  pauseTrack()
+  track.value = undefined
+  buffering.value = false
+}
+
 function playbackTime() {
   if (!track.value || !playing.value || scrubbing.value) return
   const element = track.value.kind === 'source' ? sourcePlayer.value : targetPlayer.value
@@ -197,31 +209,8 @@ function togglePlayback() {
   if (index !== undefined) void playTrack(segments.value[index], track.value.kind)
 }
 
-function waitForMedia(element: HTMLMediaElement, url: string, signal: AbortSignal): Promise<void> {
-  if (signal.aborted) return Promise.reject(signal.reason)
-  if (element.src === url && element.readyState >= 1 && !element.error) return Promise.resolve()
-  return new Promise((resolve, reject) => {
-    const timeout = window.setTimeout(() => settle(new Error('读取音频超时，请重试。')), 15000)
-    const loaded = () => settle()
-    const badFile = () => settle(new Error('无法播放音频，请检查文件是否可读取。'))
-    const abort = () => settle(signal.reason)
-    function settle(cause?: unknown) {
-      window.clearTimeout(timeout)
-      element.removeEventListener('loadedmetadata', loaded)
-      element.removeEventListener('error', badFile)
-      signal.removeEventListener('abort', abort)
-      if (cause) reject(cause)
-      else resolve()
-    }
-    element.addEventListener('loadedmetadata', loaded)
-    element.addEventListener('error', badFile)
-    signal.addEventListener('abort', abort, { once: true })
-    element.src = url
-    element.load()
-  })
-}
-
 async function playTrack(segment: Segment, kind: ReviewTrackKind) {
+  syncPlayer.value?.pause()
   const previous = track.value
   if (previous?.id === segment.id && previous.kind === kind && playing.value) { pauseTrack(); return }
   mediaRequest?.abort()
@@ -296,7 +285,7 @@ async function analyze(segment?: Segment) {
   } finally { batch.value = undefined }
 }
 
-async function exportReport(kind: 'mp3' | 'wav' | 'md' | 'merged') {
+async function exportReport(kind: 'mp3' | 'wav' | 'md' | 'merged' | 'stereo' | 'split') {
   if (exporting.value) return
   exporting.value = true
   error.value = ''
@@ -305,6 +294,7 @@ async function exportReport(kind: 'mp3' | 'wav' | 'md' | 'merged') {
     const api = services().ExportService
     if (kind === 'merged') exportPath.value = await api.ExportMergedAudio(props.session.id)
     else if (kind === 'md') exportPath.value = await api.ExportMarkdown(props.session.id)
+    else if (kind === 'stereo' || kind === 'split') exportPath.value = await api.ExportSimultaneousAudio(props.session.id, kind)
     else exportPath.value = await api.ExportAudio(props.session.id, kind)
   } catch (cause) { error.value = errorText(cause) }
   finally { exporting.value = false }
@@ -332,7 +322,7 @@ function toggleExportMenu(event: MouseEvent) {
   if (!segments.value.length || exporting.value) event.preventDefault()
 }
 
-function exportAudio(kind: 'mp3' | 'wav') {
+function exportAudio(kind: 'mp3' | 'wav' | 'stereo' | 'split') {
   closeExportMenu(true)
   void exportReport(kind)
 }
@@ -342,7 +332,7 @@ async function restartPractice() {
   restarting.value = true
   error.value = ''
   try {
-    const nextSession = await services().SessionService.RestartPractice(props.session.id)
+    const nextSession = await services().SessionService.RestartPracticeInMode(props.session.id, props.practiceMode)
     if (active) emit('practice', nextSession)
   } catch (cause) {
     if (active) error.value = errorText(cause)
@@ -392,19 +382,31 @@ onBeforeUnmount(() => {
 <template>
   <div class="page-wrap review-page">
     <header class="page-toolbar">
-      <div class="min-w-0"><h1 class="type-title">双轨复盘</h1><p class="type-caption muted mt-2"><span class="max-w-[50vw] truncate align-bottom inline-block" :title="session.title">{{ session.title }}</span><span aria-hidden="true"> · </span>{{ segments.length }} 个片段</p></div>
+      <div class="min-w-0"><h1 class="type-title">{{ simultaneous ? '同传复盘' : '双轨复盘' }}</h1><p class="type-caption muted mt-2"><span class="max-w-[50vw] truncate align-bottom inline-block" :title="session.title">{{ session.title }}</span><span aria-hidden="true"> · </span>{{ segments.length }} 个片段</p></div>
       <div class="review-actions">
-        <button v-if="session.status === 'completed'" type="button" class="btn" aria-label="重新练习当前素材" title="重新练习当前素材" :disabled="restarting || suspended" :aria-busy="restarting" @click="restartPractice">
-          <LoaderCircle v-if="restarting" :size="16" class="animate-spin" /><RotateCcw v-else :size="16" />重新练习
+        <button v-if="session.status === 'completed'" type="button" class="btn" aria-label="重新练习当前素材" :title="`以${practiceLabel[practiceMode]}模式重新练习`" :disabled="restarting || suspended" :aria-busy="restarting" @click="restartPractice">
+          <LoaderCircle v-if="restarting" :size="16" class="animate-spin" /><RotateCcw v-else :size="16" />重新练习{{ session.practiceMode && session.practiceMode !== practiceMode ? ' · ' + practiceLabel[practiceMode] : '' }}
         </button>
         <details ref="exportMenu" class="export-menu relative" @keydown.esc.prevent.stop="closeExportMenu(true)" @focusout="exportMenuFocusOut">
           <summary class="btn list-none" aria-label="选择音频导出格式" title="选择音频导出格式" :aria-disabled="!segments.length || exporting" @click="toggleExportMenu"><Download :size="16" />导出音频<ChevronDown :size="14" /></summary>
           <div class="export-options surface absolute right-0 top-[calc(100%+6px)] z-20 grid min-w-36 gap-1 p-1.5 shadow-lg">
-            <button class="btn-ghost justify-start" type="button" :disabled="!segments.length || exporting" @click="exportAudio('mp3')">导出 MP3</button>
-            <button class="btn-ghost justify-start" type="button" :disabled="!segments.length || exporting" @click="exportAudio('wav')">导出 WAV</button>
+            <template v-if="simultaneous">
+              <button class="track-export btn-ghost" type="button" :disabled="!merged || exporting" @click="exportAudio('stereo')">
+                双声道 WAV<small>一个文件，左原文、右译文</small>
+              </button>
+              <button class="track-export btn-ghost" type="button" :disabled="!merged || exporting" @click="exportAudio('split')">
+                原文与译文分轨<small>两个同步的单声道 WAV 文件</small>
+              </button>
+              <button class="btn-ghost justify-start" type="button" :disabled="exporting" @click="exportAudio('mp3')">仅译文 MP3</button>
+              <button class="btn-ghost justify-start" type="button" :disabled="exporting" @click="exportAudio('wav')">仅译文 WAV</button>
+            </template>
+            <template v-else>
+              <button class="btn-ghost justify-start" type="button" :disabled="!segments.length || exporting" @click="exportAudio('mp3')">导出 MP3</button>
+              <button class="btn-ghost justify-start" type="button" :disabled="!segments.length || exporting" @click="exportAudio('wav')">导出 WAV</button>
+            </template>
           </div>
         </details>
-        <button v-if="merged" type="button" class="btn" aria-label="导出原译融合音频" title="导出原译融合音频" :disabled="exporting" @click="exportReport('merged')"><Download :size="16" />导出原译融合音频</button>
+        <button v-if="merged && !simultaneous" type="button" class="btn" aria-label="导出原译融合音频" title="导出原译融合音频" :disabled="exporting" @click="exportReport('merged')"><Download :size="16" />导出原译融合音频</button>
         <button type="button" class="btn" aria-label="导出 Markdown 复盘文档" title="导出 Markdown 复盘文档" :disabled="!segments.length || exporting" @click="exportReport('md')"><FileText :size="16" />导出 Markdown</button>
       </div>
     </header>
@@ -413,9 +415,11 @@ onBeforeUnmount(() => {
     <p v-if="exporting" class="notice-info mb-4" role="status"><LoaderCircle :size="17" class="shrink-0 animate-spin" />正在导出…</p>
     <p v-if="exportPath" class="notice-info mb-4" role="status"><Download :size="17" class="shrink-0" />已导出到 {{ exportPath }}</p>
 
+    <SimultaneousPlayer v-if="simultaneous && merged && reviewDuration" ref="syncPlayer" :session-id="session.id" :duration="reviewDuration" @play="playFullSession" />
+
     <section v-if="session.status === 'completed' && segments.length" class="pipeline-card" aria-labelledby="review-asr-title">
       <div class="pipeline-heading">
-        <div><p class="type-meta">复盘准备</p><h2 id="review-asr-title" class="type-section mt-1">融合音频与统一识别</h2></div>
+        <div><p class="type-meta">复盘准备</p><h2 id="review-asr-title" class="type-section mt-1">{{ simultaneous ? '原文与译文分轨识别' : '融合音频与统一识别' }}</h2></div>
         <button v-if="needsModel" type="button" class="btn-primary" :aria-label="hasInstalledModel ? '选择语音识别模型' : '前往下载语音识别模型'" :title="hasInstalledModel ? '选择语音识别模型' : '前往下载语音识别模型'" :disabled="suspended" @click="emit('asrSettings')"><Settings2 :size="16" />{{ hasInstalledModel ? '选择模型' : '前往一键下载' }}</button>
         <button v-else type="button" class="btn" :aria-label="processing ? '语音识别处理中' : rerun ? '重新识别全部片段' : '开始识别全部片段'" :title="processing ? '语音识别处理中' : rerun ? '重新识别全部片段' : '开始识别全部片段'" :disabled="processing || suspended || !!busy || !!batch" @click="transcribe">
           <LoaderCircle v-if="processing" :size="16" class="animate-spin" /><RotateCcw v-else-if="rerun" :size="16" /><Play v-else :size="16" />{{ processing ? '处理中…' : rerun ? '重新识别' : '开始识别' }}
@@ -423,7 +427,7 @@ onBeforeUnmount(() => {
       </div>
       <div class="pipeline-steps" aria-label="复盘准备阶段">
         <div class="pipeline-step" :data-state="merged ? 'complete' : stage === 'merging_audio' ? 'active' : 'pending'">
-          <span class="pipeline-index number">01</span><span><strong>融合音频</strong><small>原文与译文对齐</small></span>
+          <span class="pipeline-index number">01</span><span><strong>{{ simultaneous ? '同步音频' : '融合音频' }}</strong><small>原文与译文对齐</small></span>
         </div>
         <span class="pipeline-connector" aria-hidden="true"></span>
         <div class="pipeline-step" :data-state="stage === 'completed' ? 'complete' : stage === 'transcribing' ? 'active' : 'pending'">
@@ -432,13 +436,13 @@ onBeforeUnmount(() => {
       </div>
       <div v-if="processing || stage === 'completed'" class="pipeline-status" role="status" aria-live="polite">
         <div class="pipeline-status-copy"><span>{{ progressText }}</span><span class="pipeline-count number">{{ stage === 'merging_audio' ? `${percent}%` : `${reviewProgress?.completedSegments ?? 0}/${reviewProgress?.totalSegments ?? segments.length} 段` }}</span></div>
-        <div class="progress-track" :class="{ 'progress-indeterminate': stage === 'merging_audio' && percent === 0 }" role="progressbar" aria-label="复盘识别进度" aria-valuemin="0" aria-valuemax="100" :aria-valuenow="stage === 'merging_audio' && percent === 0 ? undefined : percent" :aria-valuetext="stage === 'merging_audio' && percent === 0 ? '正在准备融合音频' : `${percent}%`">
+        <div class="progress-track" :class="{ 'progress-indeterminate': stage === 'merging_audio' && percent === 0 }" role="progressbar" aria-label="复盘识别进度" aria-valuemin="0" aria-valuemax="100" :aria-valuenow="stage === 'merging_audio' && percent === 0 ? undefined : percent" :aria-valuetext="stage === 'merging_audio' && percent === 0 ? '正在准备复盘音频' : `${percent}%`">
           <span class="progress-fill" :style="{ width: `${stage === 'merging_audio' && percent === 0 ? 30 : percent}%` }"></span>
         </div>
       </div>
       <RuntimeErrorNotice v-if="reviewError || reviewProgress?.errorMsg" :message="reviewError || reviewProgress?.errorMsg" />
     </section>
-    <p v-else-if="segments.length" class="notice-info mb-5" role="status"><AudioLines :size="17" class="mt-0.5 shrink-0" />结束练习后可生成原译融合音频并识别文稿。</p>
+    <p v-else-if="segments.length" class="notice-info mb-5" role="status"><AudioLines :size="17" class="mt-0.5 shrink-0" />结束练习后可{{ simultaneous ? '同步回听、导出双轨音频' : '生成原译融合音频' }}并识别文稿。</p>
 
     <section class="ai-toolbar" aria-label="AI 诊断工具栏">
       <div class="ai-toolbar-heading"><div><p class="type-meta">诊断工具</p><h2 class="type-section mt-1">AI 全文诊断</h2></div><p class="type-caption muted">音频与诊断结果保存在本地</p></div>
@@ -460,7 +464,7 @@ onBeforeUnmount(() => {
     </div>
 
     <div v-if="loading" class="surface quiet flex min-h-32 items-center justify-center gap-2"><LoaderCircle :size="18" class="animate-spin" />正在读取复盘片段</div>
-    <div v-else-if="!segments.length" class="surface flex flex-col items-start gap-4 p-7"><p class="muted">本场练习还没有录音片段。</p><button class="btn-primary" type="button" aria-label="返回交传练习室" title="返回交传练习室" @click="emit('studio')"><Mic :size="16" />返回练习室</button></div>
+    <div v-else-if="!segments.length" class="surface flex flex-col items-start gap-4 p-7"><p class="muted">本场练习还没有录音片段。</p><button class="btn-primary" type="button" aria-label="返回练习室" title="返回练习室" @click="emit('studio')"><Mic :size="16" />返回练习室</button></div>
     <div v-else ref="reviewList" class="relative [overflow-anchor:none]" role="list" aria-label="复盘片段" :style="{ height: `${reviewHeight}px` }">
       <article v-for="{ row, segment, report } in visibleSegments" :key="row.key" class="review-card surface absolute inset-x-0 min-w-0 overflow-hidden"
         role="listitem" :style="{ top: `${row.top}px` }" :data-virtual-row="row.key" :data-playing="track?.id === segment.id" :aria-posinset="row.index + 1" :aria-setsize="segments.length">
@@ -514,6 +518,8 @@ onBeforeUnmount(() => {
 .review-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
 .review-actions .btn, .review-actions summary { max-width: 100%; }
 .export-options { max-width: min(280px, calc(100vw - 48px)); }
+.track-export { flex-direction: column; align-items: flex-start; gap: 2px; white-space: nowrap; color: rgb(var(--text-primary)); }
+.track-export small { font-size: var(--type-meta); font-weight: 400; color: rgb(var(--text-secondary)); }
 .pipeline-card, .ai-toolbar { display: grid; gap: 18px; margin-bottom: 20px; padding: 20px; border: 1px solid rgb(var(--separator)); border-radius: 16px; background: rgb(var(--bg-surface)); }
 .pipeline-heading, .ai-toolbar-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
 .pipeline-steps { display: grid; grid-template-columns: minmax(0, 1fr) minmax(24px, .16fr) minmax(0, 1fr); align-items: center; gap: 12px; }

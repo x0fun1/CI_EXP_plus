@@ -20,10 +20,15 @@ import (
 )
 
 const maxRecordingBytes = 64 << 20
+const maxInterpretationTailMs = 15_000
 
 type SegmentService struct{ w *Workspace }
 
 func NewSegmentService(w *Workspace) *SegmentService { return &SegmentService{w: w} }
+
+func (s *SegmentService) SetSimultaneousCapturePending(pending bool) {
+	s.w.simCapturePending.Store(pending)
+}
 
 func (s *SegmentService) ListSegments(sessionID string) ([]model.Segment, error) {
 	segments, err := db.Segments(s.w.ctx, s.w.db, sessionID)
@@ -101,6 +106,9 @@ func (s *SegmentService) SetCuePoints(sessionID string, times []int64) ([]int64,
 	if err != nil {
 		return nil, missing(err, "练习")
 	}
+	if session.PracticeMode == model.Simultaneous {
+		return nil, errors.New("同传练习不使用交传打点")
+	}
 	for _, t := range times {
 		if t <= 0 || t >= session.DurationMs {
 			return nil, errors.New("预设打点必须位于原声开始和结束之间")
@@ -126,6 +134,14 @@ func (s *SegmentService) SetCuePoints(sessionID string, times []int64) ([]int64,
 }
 
 func (s *SegmentService) SaveRecording(sessionID string, startMs, endMs int64, wavBase64 string) (model.Segment, error) {
+	return s.saveRecording(sessionID, model.Consecutive, startMs, endMs, wavBase64)
+}
+
+func (s *SegmentService) SaveSimultaneousRecording(sessionID string, startMs, endMs int64, wavBase64 string) (model.Segment, error) {
+	return s.saveRecording(sessionID, model.Simultaneous, startMs, endMs, wavBase64)
+}
+
+func (s *SegmentService) saveRecording(sessionID, mode string, startMs, endMs int64, wavBase64 string) (model.Segment, error) {
 	if !validID(sessionID) || startMs < 0 || endMs <= startMs {
 		return model.Segment{}, errors.New("录音对应的原文时间范围无效")
 	}
@@ -140,11 +156,8 @@ func (s *SegmentService) SaveRecording(sessionID string, startMs, endMs int64, w
 	if err != nil {
 		return model.Segment{}, err
 	}
-	durationMs := max(int64(1), int64(len(pcm))/32)
-	return s.save(sessionID, startMs, endMs, durationMs, wav)
-}
-
-func (s *SegmentService) save(sessionID string, startMs, endMs, durationMs int64, wav []byte) (model.Segment, error) {
+	samples := int64(len(pcm)) / media.PCMFrameBytes
+	durationMs := max(int64(1), samples/reviewSamplesPerMs)
 	s.w.files.Lock()
 	defer s.w.files.Unlock()
 	ctx := s.w.ctx
@@ -156,6 +169,9 @@ func (s *SegmentService) save(sessionID string, startMs, endMs, durationMs int64
 	session, err := db.Session(ctx, tx, sessionID)
 	if err != nil {
 		return model.Segment{}, missing(err, "练习")
+	}
+	if session.PracticeMode != mode {
+		return model.Segment{}, errors.New("录音模式与练习不匹配，请重新打开练习")
 	}
 	if endMs > session.DurationMs {
 		return model.Segment{}, errors.New("片段结束时间超过原声时长")
@@ -178,6 +194,18 @@ func (s *SegmentService) save(sessionID string, startMs, endMs, durationMs int64
 	}
 	if startMs < lastEnd {
 		return model.Segment{}, errors.New("本段与已保存的原文时间范围重叠")
+	}
+	if mode == model.Simultaneous {
+		// Every capture checkpoint is on the source clock. Only the final one
+		// may carry a short interpreting tail after the original has ended.
+		span := endMs - startMs
+		if lastID != "" && startMs != lastEnd {
+			return model.Segment{}, errors.New("同传录音需要紧接上次保存的位置")
+		}
+		if samples%reviewSamplesPerMs != 0 || durationMs < span ||
+			(durationMs > span && (endMs != session.DurationMs || durationMs-span > maxInterpretationTailMs)) {
+			return model.Segment{}, errors.New("同传录音时长与原文播放区间不一致")
+		}
 	}
 	seq := lastSeq + 1
 	id := uuid.NewString()

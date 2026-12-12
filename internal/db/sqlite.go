@@ -62,7 +62,7 @@ CREATE TABLE IF NOT EXISTS prompt_templates (
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );`
 
-const schemaVersion = 8
+const schemaVersion = 9
 
 func Open(ctx context.Context, path string) (*sql.DB, error) {
 	abs, err := filepath.Abs(path)
@@ -181,6 +181,21 @@ PRAGMA user_version=7;`); err != nil {
 		}
 		if _, err := tx.ExecContext(ctx, `PRAGMA user_version=8`); err != nil {
 			return fmt.Errorf("记录素材自动打点版本: %w", err)
+		}
+	}
+	if version < 9 {
+		columns, err := tableColumns(ctx, tx, "sessions")
+		if err != nil {
+			return fmt.Errorf("读取练习表结构: %w", err)
+		}
+		if !columns["practice_mode"] {
+			if _, err := tx.ExecContext(ctx, `ALTER TABLE sessions ADD COLUMN practice_mode TEXT NOT NULL
+				DEFAULT 'consecutive' CHECK (practice_mode IN ('consecutive','simultaneous'))`); err != nil {
+				return fmt.Errorf("升级练习模式: %w", err)
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `PRAGMA user_version=9`); err != nil {
+			return fmt.Errorf("记录练习模式版本: %w", err)
 		}
 	}
 	return tx.Commit()

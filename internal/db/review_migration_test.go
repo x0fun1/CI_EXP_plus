@@ -45,7 +45,7 @@ INSERT INTO segments (id,session_id,seq_index,source_start_ms,source_end_ms,sour
 	}
 	defer conn.Close()
 	session, err := Session(ctx, conn, "old")
-	if err != nil || session.Status != "completed" || session.MergedAudioPath != "" {
+	if err != nil || session.Status != "completed" || session.MergedAudioPath != "" || session.PracticeMode != "consecutive" {
 		t.Fatalf("legacy session should have no merged cache: %+v, %v", session, err)
 	}
 	old, err := Segments(ctx, conn, "old")

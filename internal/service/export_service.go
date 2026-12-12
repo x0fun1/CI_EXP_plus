@@ -53,6 +53,9 @@ func (s *ExportService) ExportMergedAudio(sessionID string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if session.PracticeMode == model.Simultaneous {
+		return "", errors.New("请使用同传双声道或分轨导出")
+	}
 	if session.MergedAudioPath == "" {
 		return "", errors.New("此练习尚未生成原译融合音频")
 	}
@@ -134,13 +137,17 @@ func (s *ExportService) material(id string) (model.Session, []model.Segment, err
 	return s.w.withSessionPaths(session), segments, err
 }
 
-func (s *ExportService) pickDestination(title, ext, dialogTitle string) (string, error) {
-	name := strings.TrimSpace(strings.Map(func(r rune) rune {
+func exportName(title string) string {
+	return strings.TrimSpace(strings.Map(func(r rune) rune {
 		if r < 32 || strings.ContainsRune(`<>:"/\|?*`, r) {
 			return '_'
 		}
 		return r
 	}, title))
+}
+
+func (s *ExportService) pickDestination(title, ext, dialogTitle string) (string, error) {
+	name := exportName(title)
 	path, err := runtime.SaveFileDialog(s.w.wails, runtime.SaveDialogOptions{
 		Title: dialogTitle, DefaultFilename: name + "." + ext, CanCreateDirectories: true,
 		Filters: []runtime.FileFilter{{DisplayName: strings.ToUpper(ext), Pattern: "*." + ext}},
@@ -234,7 +241,11 @@ func (s *ExportService) writeAudio(dest, format string, segments []model.Segment
 
 func markdownReport(session model.Session, segments []model.Segment) string {
 	var out strings.Builder
-	fmt.Fprintf(&out, "# %s · 交传复盘\n\n", markdownLine(session.Title))
+	mode := "交传"
+	if session.PracticeMode == model.Simultaneous {
+		mode = "同传"
+	}
+	fmt.Fprintf(&out, "# %s · %s复盘\n\n", markdownLine(session.Title), mode)
 	name := session.Title
 	if session.MediaPath != "" {
 		name = filepath.Base(session.MediaPath)

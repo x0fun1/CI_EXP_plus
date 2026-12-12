@@ -1,11 +1,11 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { Archive, AudioLines, ChevronRight, Clock3, Film, FolderOpen, Layers3, LoaderCircle, Play, Search, Trash2 } from 'lucide-vue-next'
-import { clock, errorText, services, sessionLabel, type SessionSummary } from '../api'
+import { clock, errorText, practiceLabel, services, sessionLabel, type PracticeMode, type SessionSummary } from '../api'
 import ImportZone from '../components/ImportZone.vue'
 import RuntimeErrorNotice from '../components/RuntimeErrorNotice.vue'
 
-defineProps<{ importing: boolean; importError: string }>()
+defineProps<{ importing: boolean; importError: string; practiceMode: PracticeMode }>()
 const emit = defineEmits<{ browse: []; practice: [session: SessionSummary]; review: [session: SessionSummary]; deleted: [id: string] }>()
 const sessions = ref<SessionSummary[]>([])
 const loading = ref(true)
@@ -56,7 +56,7 @@ onMounted(refresh)
       <h1 class="page-title">练习工作台</h1>
       <p class="muted mt-1.5 w-full">导入一段素材开始练习，或回到上一次的进度。</p>
     </header>
-    <ImportZone :busy="importing" @browse="emit('browse')" />
+    <ImportZone :busy="importing" :practice-mode="practiceMode" @browse="emit('browse')" />
     <RuntimeErrorNotice v-if="importError" :message="importError" class="mt-4" />
 
     <section class="mt-9" aria-labelledby="history-title">
@@ -99,6 +99,7 @@ onMounted(refresh)
               <span class="pill" :class="session.status === 'completed' ? 'pill-green' : session.status === 'practicing' ? 'pill-indigo' : ''">{{ sessionLabel[session.status] }}</span>
             </div>
             <div class="quiet mt-1.5 flex flex-wrap items-center gap-x-4 gap-y-0.5 text-xs">
+              <span class="font-medium">{{ practiceLabel[session.status === 'draft' ? practiceMode : session.practiceMode] }}</span>
               <span class="number inline-flex items-center gap-1.5"><Clock3 :size="13" />{{ clock(session.durationMs) }}</span>
               <span class="inline-flex items-center gap-1.5"><Layers3 :size="13" />{{ session.segmentCount }} 段</span>
               <time :datetime="session.updatedAt">{{ date.format(new Date(session.updatedAt)) }}</time>

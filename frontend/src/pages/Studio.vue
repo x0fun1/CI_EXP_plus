@@ -6,13 +6,18 @@ import Regions from 'wavesurfer.js/dist/plugins/regions.esm.js'
 import { clock, errorText, mergeSegment, services, type Segment, type Session } from '../api'
 import { boundedPracticeSeek, boundedRecordingEnd, nextCueAfter, normalizeCuePoints } from '../cues'
 import { Microphone, wavBase64 } from '../recorder'
+import { SimultaneousCapture, tailMs } from '../simultaneous'
 import { waveformPeaks } from '../waveform_peaks'
 import RuntimeErrorNotice from '../components/RuntimeErrorNotice.vue'
 
 const props = defineProps<{ session: Session; importing: boolean; importError: string }>()
 const emit = defineEmits<{ locked: [value: boolean]; session: [value: Session]; review: []; browse: [] }>()
-type Phase = 'loading' | 'ready' | 'preparing' | 'playing' | 'paused' | 'cue' | 'recording' | 'saving' | 'unsaved' | 'completed'
+type Phase = 'loading' | 'ready' | 'preparing' | 'playing' | 'paused' | 'cue' | 'recording' | 'interpreting' | 'tail' | 'saving' | 'unsaved' | 'completed'
 const phase = ref<Phase>('loading')
+const simultaneous = computed(() => props.session.practiceMode === 'simultaneous')
+const live = computed(() => phase.value === 'interpreting' || phase.value === 'tail')
+const volume = ref(1)
+const remaining = ref(0)
 const mode = ref<'blind' | 'preset'>('blind')
 const speed = ref(1)
 const beep = ref(localStorage.getItem('beep') !== 'off')
@@ -40,12 +45,27 @@ const waveform = ref<HTMLDivElement>()
 const microphone = new Microphone()
 const duration = computed(() => props.session.durationMs)
 const latestEnd = computed(() => segments.value.at(-1)?.sourceEndMs ?? 0)
-const locked = computed(() => ['preparing', 'cue', 'recording', 'saving', 'unsaved'].includes(phase.value) || ending.value)
+const locked = computed(() => live.value || ['preparing', 'cue', 'recording', 'saving', 'unsaved'].includes(phase.value) || ending.value)
 const editable = computed(() => ['ready', 'paused'].includes(phase.value) && loaded.value && !ending.value && !props.importing)
-const canSeek = computed(() => loaded.value && !ending.value && !props.importing && !cueSaving.value && (editable.value || phase.value === 'playing'))
-const canEditCue = computed(() => editable.value && mode.value === 'preset' && !cueSaving.value && !cueAnalysisActive.value)
-const nextCue = computed(() => mode.value === 'preset' ? nextCueAfter(cues.value, segmentStart.value) : undefined)
+const canSeek = computed(() => loaded.value && !ending.value && !props.importing && !cueSaving.value &&
+  (!simultaneous.value || !segments.value.length) && (editable.value || phase.value === 'playing'))
+const canEditCue = computed(() => !simultaneous.value && editable.value && mode.value === 'preset' && !cueSaving.value && !cueAnalysisActive.value)
+const nextCue = computed(() => !simultaneous.value && mode.value === 'preset' ? nextCueAfter(cues.value, segmentStart.value) : undefined)
 const segmentStart = ref(0)
+const canChangeMode = computed(() => !locked.value && phase.value !== 'playing' && !cueSaving.value && !cueAnalysisActive.value)
+defineExpose({ canChangeMode })
+
+let tailStart = 0
+let tailTimer: number | undefined
+let finishAfterSave = false
+let closeRequested = false
+let removeCloseListener: (() => void) | undefined
+const capture = new SimultaneousCapture(microphone, props.session.id, segment => {
+  if (!active) return
+  segments.value = mergeSegment(segments.value, segment)
+  segmentStart.value = segment.sourceEndMs
+  emit('session', { ...props.session, status: segment.sourceEndMs >= duration.value ? 'completed' : 'practicing', updatedAt: segment.createdAt })
+})
 
 let segmentEnd = 0
 let began = 0
@@ -75,13 +95,34 @@ const statusInfo: Record<Phase, { label: string; detail: string }> = {
   paused: { label: '原文已暂停', detail: '可继续播放，或拖动进度调整下一段起点' },
   cue: { label: '准备录音', detail: '提示音结束后开始口译' },
   recording: { label: '译员录音中', detail: '完成口译后按回车保存' },
+  interpreting: { label: '同传录音中', detail: '正在播放原文并录制译文' },
+  tail: { label: '原文已结束', detail: '可继续录制最后一句译文' },
   saving: { label: '正在保存本段', detail: '正在写入独立录音切片' },
   unsaved: { label: '本段录音待保存', detail: '重试保存，或确认放弃本段录音' },
   completed: { label: '练习已完成', detail: '可以回听原文与译文并生成诊断报告' },
 }
 
 watch(locked, value => emit('locked', value), { flush: 'sync' })
+const status = computed(() => {
+  if (simultaneous.value) {
+    switch (phase.value) {
+      case 'ready': return { label: '准备开始同传', detail: '播放原文时同步录制译文。建议佩戴耳机，避免麦克风录入原声。' }
+      case 'paused': return { label: '同传已暂停', detail: segments.value.length ? '译文已保存，可从当前位置继续。' : '准备好后可重新开始。' }
+      case 'tail': return { label: '原文已结束', detail: `继续录制最后一句译文，${remaining.value} 秒后自动结束。` }
+      case 'saving': return { label: '正在保存同传录音', detail: '正在对齐原文与译文' }
+      case 'unsaved': return { label: '录音尚未保存', detail: '重试保存，或放弃尚未写入的录音。' }
+    }
+  }
+  return statusInfo[phase.value]
+})
 watch(speed, value => { if (player.value) player.value.playbackRate = value })
+watch(volume, value => { if (player.value) player.value.volume = value })
+watch(simultaneous, value => {
+  cueTool.value = false
+  if (value) speed.value = 1
+  else volume.value = 1
+  drawMarkers()
+})
 watch(beep, value => localStorage.setItem('beep', value ? 'on' : 'off'))
 watch(denoise, value => {
   localStorage.setItem('denoise', value ? 'on' : 'off')
@@ -96,7 +137,7 @@ watch(mode, (value, previous) => {
 function drawMarkers() {
   if (!regions || !wave?.getDuration()) return
   const saved = new Set(segments.value.map(segment => segment.sourceEndMs))
-  const points = normalizeCuePoints([...cues.value, ...saved], duration.value)
+  const points = simultaneous.value ? [] : normalizeCuePoints([...cues.value, ...saved], duration.value)
   const current = new Set(points)
   for (const [ms, marker] of markers) {
     if (!current.has(ms)) {
@@ -299,6 +340,15 @@ function finishSeek() {
 
 function updateTime() {
   const audio = player.value
+  if (audio && phase.value === 'interpreting') {
+    position.value = sourcePosition()
+    capture.checkpoint(position.value, duration.value, cause => {
+      if (!live.value) return
+      error.value = errorText(cause)
+      void stopSimultaneous(false)
+    })
+    return
+  }
   if (!audio || !loaded.value || phase.value !== 'playing') return
   if (scrubbing.value) return
   if (audio.currentTime * 1000 < latestEnd.value) {
@@ -311,15 +361,16 @@ function updateTime() {
 }
 
 function loop(now: number) {
-  if (phase.value === 'playing') updateTime()
-  if (phase.value === 'recording') {
+  if (phase.value === 'playing' || phase.value === 'interpreting') updateTime()
+  if (phase.value === 'tail') remaining.value = Math.max(0, Math.ceil((tailStart + tailMs - now) / 1000))
+  if (phase.value === 'recording' || live.value) {
     elapsed.value = now - began
     if (now - lastMeter > 48) {
       lastMeter = now
       levels.value = [...levels.value.slice(1), microphone.level()]
     }
   }
-  if (active && (phase.value === 'playing' || phase.value === 'recording')) sampleFrame = requestAnimationFrame(loop)
+  if (active && (phase.value === 'playing' || phase.value === 'recording' || live.value)) sampleFrame = requestAnimationFrame(loop)
 }
 
 function startFrames() {
@@ -347,15 +398,20 @@ function metadata() {
   if (!audio || !Number.isFinite(audio.duration)) return
   audio.currentTime = Math.min(audio.duration, position.value / 1000)
   audio.playbackRate = speed.value
+  audio.volume = volume.value
   loaded.value = true
   compatible.value = false
-  if (phase.value === 'loading' && active) phase.value = props.session.status === 'completed' ? 'completed' : 'ready'
+  if (phase.value === 'loading' && active) {
+    phase.value = props.session.status === 'completed' ? 'completed' : simultaneous.value && segments.value.length ? 'paused' : 'ready'
+  }
   drawMarkers()
 }
 
 async function mediaError() {
   if (!active || compatible.value || !player.value) return
   const audio = player.value
+  if (live.value) await stopSimultaneous(false)
+  if (!active) return
   loaded.value = false
   if (phase.value === 'playing') phase.value = 'paused'
   if (fallback) {
@@ -383,11 +439,97 @@ async function play() {
   try {
     await microphone.prepare(denoise.value)
     if (!active) return
+    if (simultaneous.value) {
+      await services().SegmentService.SetSimultaneousCapturePending(true)
+      if (!active) return
+      audio.playbackRate = 1
+      audio.currentTime = segmentStart.value / 1000
+    }
     await audio.play()
     if (!active) { audio.pause(); return }
-    phase.value = 'playing'
+    if (simultaneous.value) {
+      capture.start(segmentStart.value, () => {
+        if (!live.value) return
+        error.value = '麦克风已断开，已暂停原文。请重新连接后继续。'
+        void stopSimultaneous(false)
+      })
+      elapsed.value = 0
+      began = performance.now()
+      phase.value = 'interpreting'
+      if (closeRequested) { void stopSimultaneous(false); return }
+    } else phase.value = 'playing'
     startFrames()
-  } catch (cause) { if (active) { error.value = errorText(cause); phase.value = 'paused' } }
+  } catch (cause) {
+    audio.pause()
+    microphone.release()
+    if (simultaneous.value) await releaseCaptureGuard()
+    if (active) { error.value = errorText(cause); phase.value = 'paused' }
+  }
+}
+
+async function releaseCaptureGuard() {
+  await services().SegmentService.SetSimultaneousCapturePending(false)
+  if (closeRequested) window.runtime.Quit()
+}
+
+function sourcePosition() {
+  const ms = Math.round((player.value?.currentTime ?? 0) * 1000)
+  return Number.isFinite(ms) && ms >= position.value ? Math.min(ms, duration.value) : position.value
+}
+
+function interrupted() {
+  if (phase.value !== 'interpreting' || player.value?.ended || !active) return
+  error.value = '原文播放中断，同传已同步暂停。准备好后可继续。'
+  void stopSimultaneous(false)
+}
+
+// Freeze the playback boundary before any asynchronous conversion or IPC.
+// Only a natural end allows recording beyond the source, for the last phrase.
+async function stopSimultaneous(finishNow: boolean) {
+  if (!live.value) return
+  const tail = phase.value === 'tail'
+  window.clearTimeout(tailTimer)
+  phase.value = 'saving'
+  player.value?.pause()
+  const end = tail ? duration.value : sourcePosition()
+  const extraMs = tail ? Math.max(0, Math.min(tailMs, Math.round(performance.now() - tailStart))) : 0
+  position.value = end
+  finishAfterSave = finishNow || end === duration.value
+  try {
+    await capture.stop(end, extraMs)
+    await afterSimultaneousSave()
+  } catch (cause) {
+    if (active) { error.value = errorText(cause); closeRequested = false; phase.value = 'unsaved' }
+  }
+}
+
+async function afterSimultaneousSave() {
+  if (!active) return
+  position.value = segmentStart.value
+  if (player.value && !player.value.error) player.value.currentTime = position.value / 1000
+  if (!finishAfterSave || !segments.value.length) {
+    await releaseCaptureGuard()
+    phase.value = segments.value.length ? 'paused' : 'ready'
+    return
+  }
+  const completed = await services().SessionService.FinishSession(props.session.id)
+  await releaseCaptureGuard()
+  if (!active) return
+  emit('session', completed)
+  phase.value = 'completed'
+  emit('review')
+}
+
+async function retrySimultaneous() {
+  if (phase.value !== 'unsaved') return
+  phase.value = 'saving'
+  error.value = ''
+  try {
+    await capture.retry()
+    await afterSimultaneousSave()
+  } catch (cause) {
+    if (active) { error.value = errorText(cause); closeRequested = false; phase.value = 'unsaved' }
+  }
 }
 
 function pause() {
@@ -429,6 +571,15 @@ function manualCut() {
 }
 
 function endOfSource() {
+  if (simultaneous.value) {
+    if (phase.value !== 'interpreting') return
+    position.value = duration.value
+    phase.value = 'tail'
+    tailStart = performance.now()
+    remaining.value = tailMs / 1000
+    tailTimer = window.setTimeout(() => { void stopSimultaneous(true) }, tailMs)
+    return
+  }
   void startRecording(duration.value)
 }
 
@@ -454,6 +605,22 @@ async function saveRecording() {
 }
 
 async function discardRecording() {
+  if (simultaneous.value) {
+    try {
+      // If the reply was lost, a retry may already have committed on disk.
+      const history = await services().SegmentService.ListSegments(props.session.id)
+      capture.discard()
+      await releaseCaptureGuard()
+      segments.value = history
+      segmentStart.value = latestEnd.value
+      position.value = latestEnd.value
+      if (player.value) player.value.currentTime = position.value / 1000
+      error.value = ''
+      phase.value = history.length ? (latestEnd.value >= duration.value ? 'completed' : 'paused') : 'ready'
+      emit('session', { ...props.session, status: phase.value === 'completed' ? 'completed' : history.length ? 'practicing' : 'draft' })
+    } catch (cause) { error.value = errorText(cause) }
+    return
+  }
   wav = undefined
   microphone.release()
   phase.value = 'paused'
@@ -481,12 +648,32 @@ async function finish() {
 function shortcut(event: KeyboardEvent) {
   if (event.isComposing || event.repeat || event.ctrlKey || event.metaKey || event.altKey || event.defaultPrevented ||
     (event.target instanceof HTMLElement && event.target.closest('button,a,summary,input,select,textarea,dialog,[contenteditable]'))) return
+  if (simultaneous.value) {
+    if (event.code === 'Space' && (phase.value === 'interpreting' || editable.value)) {
+      event.preventDefault()
+      if (live.value) void stopSimultaneous(false)
+      else void play()
+    }
+    if (event.key === 'Enter' && (live.value || (phase.value === 'paused' && segments.value.length))) {
+      event.preventDefault()
+      if (live.value) void stopSimultaneous(true)
+      else void finish()
+    }
+    return
+  }
   if (event.code === 'Space' && phase.value === 'playing') { event.preventDefault(); manualCut() }
   if (event.key === 'Enter' && phase.value === 'recording') { event.preventDefault(); void saveRecording() }
 }
 
 onMounted(async () => {
   window.addEventListener('keydown', shortcut)
+  removeCloseListener = window.runtime.EventsOn('practice:close', () => {
+    if (!active || !simultaneous.value) return
+    closeRequested = true
+    if (live.value) void stopSimultaneous(false)
+    else if (phase.value === 'unsaved') error.value = '录音尚未保存。重试保存或放弃未保存的录音后将退出。'
+    else if (!locked.value) window.runtime.Quit()
+  })
   try {
     const { SegmentService } = services()
     const [history, points] = await Promise.all([SegmentService.ListSegments(props.session.id), SegmentService.GetCuePoints(props.session.id)])
@@ -503,6 +690,8 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   active = false
+  removeCloseListener?.()
+  window.clearTimeout(tailTimer)
   void cancelCueAnalysis()
   if (cueMessageTimeout !== undefined) clearTimeout(cueMessageTimeout)
   void services().SessionService.CancelWaveform(props.session.id).catch(() => {})
@@ -519,13 +708,13 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="page-wrap studio-page">
+  <div class="page-wrap studio-page" :class="{ 'sim-studio': simultaneous }">
     <header class="page-toolbar">
       <div>
-        <h1 class="type-title">交传练习室</h1>
-        <div class="muted type-caption mt-2 flex flex-wrap items-center gap-2.5"><span class="max-w-[60vw] truncate" :title="session.title">{{ session.title }}</span><span aria-hidden="true">·</span><span class="number">{{ clock(duration) }}</span><span class="studio-segment-count number">已完成 {{ segments.length }} 段</span></div>
+        <h1 class="type-title">{{ simultaneous ? '同传练习室' : '交传练习室' }}</h1>
+        <div class="muted type-caption mt-2 flex flex-wrap items-center gap-2.5"><span class="max-w-[60vw] truncate" :title="session.title">{{ session.title }}</span><span aria-hidden="true">·</span><span class="number">{{ clock(duration) }}</span><span class="studio-segment-count number">{{ simultaneous ? (segments.length ? '已保存至 ' + clock(latestEnd) : '边听边译') : '已完成 ' + segments.length + ' 段' }}</span></div>
       </div>
-      <button v-if="phase !== 'completed' && segments.length" type="button" class="btn" aria-label="结束练习并进入复盘" title="结束练习并进入复盘" :disabled="locked || importing" @click="finish"><Flag :size="15" />结束练习并进入复盘</button>
+      <button v-if="!simultaneous && phase !== 'completed' && segments.length" type="button" class="btn" aria-label="结束练习并进入复盘" title="结束练习并进入复盘" :disabled="locked || importing" @click="finish"><Flag :size="15" />结束练习并进入复盘</button>
     </header>
 
     <RuntimeErrorNotice v-if="error || importError" :message="error || importError" class="mb-4" />
@@ -534,7 +723,11 @@ onBeforeUnmount(() => {
         <section class="min-w-0 overflow-hidden" aria-label="原声和波形">
           <div class="console-toolbar">
             <div class="flex items-center gap-2.5"><AudioLines :size="18" class="accent" /><h2 class="type-section">原声时间轴</h2></div>
-            <div class="flex flex-wrap items-center gap-2">
+            <label v-if="simultaneous" class="muted flex items-center gap-2">
+              <Volume2 :size="16" aria-hidden="true" />原文音量
+              <input v-model.number="volume" class="w-28" type="range" min="0" max="1" step="0.01" aria-label="原文音量" :aria-valuetext="Math.round(volume * 100) + '%'">
+            </label>
+            <div v-else class="flex flex-wrap items-center gap-2">
               <div class="mode-switch" aria-label="分段模式">
                 <button v-for="item in (['blind', 'preset'] as const)" :key="item" type="button" class="mode-btn" :aria-pressed="mode === item" :disabled="!editable || cueSaving || cueAnalysisActive || waveLoading" @click="mode = item; cueTool = false">{{ item === 'blind' ? '实时盲听' : '预设打点' }}</button>
               </div>
@@ -542,8 +735,8 @@ onBeforeUnmount(() => {
             </div>
           </div>
           <div class="waveform-layout" :class="session.mediaType === 'video' ? 'lg:grid-cols-[minmax(180px,1fr)_minmax(0,2fr)]' : ''">
-            <video v-if="session.mediaType === 'video'" ref="player" class="source-video" aria-label="原文视频" playsinline preload="metadata" @loadedmetadata="metadata" @timeupdate="updateTime" @ended="endOfSource" @error="mediaError"></video>
-            <audio v-else ref="player" preload="metadata" @loadedmetadata="metadata" @timeupdate="updateTime" @ended="endOfSource" @error="mediaError"></audio>
+            <video v-if="session.mediaType === 'video'" ref="player" class="source-video" aria-label="原文视频" playsinline preload="metadata" @loadedmetadata="metadata" @timeupdate="updateTime" @waiting="interrupted" @pause="interrupted" @ended="endOfSource" @error="mediaError"></video>
+            <audio v-else ref="player" preload="metadata" @loadedmetadata="metadata" @timeupdate="updateTime" @waiting="interrupted" @pause="interrupted" @ended="endOfSource" @error="mediaError"></audio>
             <div class="min-w-0">
               <div class="waveform-canvas" :class="cueTool ? 'cursor-crosshair' : ''" aria-label="原声波形" :aria-disabled="!canSeek">
                 <div ref="waveform" class="waveform min-h-[140px]"></div>
@@ -551,11 +744,11 @@ onBeforeUnmount(() => {
                   <LoaderCircle v-if="compatible || waveLoading || cueAnalysisLoading" :size="14" class="animate-spin" />{{ compatible ? '正在转换为可播放格式…' : waveLoading ? '正在生成波形…' : cueAnalysisLoading ? '正在分析静音并生成打点…' : '波形不可用，仍可使用进度条' }}
                 </p>
               </div>
-              <input type="range" class="source-range" aria-label="原声进度" :min="latestEnd" :max="duration" :value="position" :disabled="!canSeek || latestEnd >= duration" @pointerdown="scrubbing = true" @pointerup="finishSeek" @pointercancel="finishSeek" @input="seek(Number(($event.target as HTMLInputElement).value))" @change="finishSeek" @blur="finishSeek">
+              <input type="range" class="source-range" aria-label="原声进度" :min="simultaneous ? 0 : latestEnd" :max="duration" :value="position" :disabled="!canSeek || latestEnd >= duration" @pointerdown="scrubbing = true" @pointerup="finishSeek" @pointercancel="finishSeek" @input="seek(Number(($event.target as HTMLInputElement).value))" @change="finishSeek" @blur="finishSeek">
               <div class="timeline-labels"><span class="number">{{ clock(position, true) }}</span><span v-if="nextCue !== undefined" class="number hidden sm:inline">下一打点 {{ clock(nextCue, true) }}</span><span class="number">{{ clock(duration, true) }}</span></div>
             </div>
           </div>
-          <div v-if="mode === 'preset'" class="cue-tools">
+          <div v-if="!simultaneous && mode === 'preset'" class="cue-tools">
             <button type="button" class="btn" :class="cueTool ? 'cue-tool-active' : ''" :title="cueTool ? '结束波形打点' : '启用波形打点'" :aria-pressed="cueTool" :disabled="!canEditCue" @click="cueTool = !cueTool"><Flag :size="14" />{{ cueTool ? '结束打点' : '在波形上打点' }}</button>
             <button type="button" class="btn-ghost" :disabled="!canEditCue || position <= latestEnd || position >= duration" @click="addCue(position)">在当前位置打点</button>
             <button type="button" class="btn-ghost" aria-label="自动打点" title="检测超过 2.5 秒的空白停顿并自动打点" :disabled="!canEditCue" @click="requestAutoMark"><LoaderCircle v-if="cueAnalysisActive" :size="14" class="animate-spin" aria-hidden="true" /><AudioLines v-else :size="14" aria-hidden="true" />{{ cueAnalysisActive ? '分析中...' : '自动打点' }}</button>
@@ -571,21 +764,39 @@ onBeforeUnmount(() => {
         </section>
 
         <section class="console-control" aria-label="练习控制">
-          <p class="console-eyebrow number">本轮 · {{ String(segments.length + 1).padStart(2, '0') }}</p>
+          <p class="console-eyebrow number">{{ simultaneous ? '同声传译' : '本轮 · ' + String(segments.length + 1).padStart(2, '0') }}</p>
           <div class="console-status" aria-live="polite">
-            <span v-if="phase === 'recording'" class="status-dot recording-dot" aria-hidden="true"></span>
+            <span v-if="phase === 'recording' || live" class="status-dot recording-dot" aria-hidden="true"></span>
             <span v-else-if="phase === 'playing'" class="status-dot playing-dot" aria-hidden="true"></span>
             <LoaderCircle v-else-if="locked && phase !== 'unsaved'" :size="19" class="accent animate-spin" />
             <Check v-else-if="phase === 'completed'" :size="22" class="completed-icon" />
-            <h2 class="console-status-title">{{ statusInfo[phase].label }}</h2>
+            <h2 class="console-status-title">{{ status.label }}</h2>
           </div>
-          <div v-if="phase === 'recording'" class="recording-meter" aria-label="麦克风实时音量">
+          <div v-if="phase === 'recording' || live" class="recording-meter" aria-label="麦克风实时音量">
             <div class="meter-bars" aria-hidden="true"><span v-for="(level, n) in levels" :key="n" :style="{ height: `${4 + 30 * level}px`, opacity: 0.35 + n / levels.length * 0.65 }"></span></div>
-            <span class="recording-time number">{{ clock(elapsed, true) }}</span>
+            <span class="recording-time number">{{ clock(simultaneous ? position - (segments[0]?.sourceStartMs ?? segmentStart) + (phase === 'tail' ? tailMs - remaining * 1000 : 0) : elapsed, true) }}</span>
           </div>
-          <p v-else class="muted type-caption">{{ statusInfo[phase].detail }}</p>
+          <p v-if="phase !== 'recording'" class="muted type-caption">{{ status.detail }}</p>
 
-          <div class="console-actions">
+          <div v-if="simultaneous" class="console-actions">
+            <button v-if="phase === 'ready' || phase === 'paused'" type="button" class="btn-primary min-h-11" :disabled="!editable"
+              aria-keyshortcuts="Space" @click="play">
+              <Mic :size="16" aria-hidden="true" />{{ segments.length ? '继续同传' : '开始同传' }}<kbd class="key" aria-hidden="true">Space</kbd>
+            </button>
+            <button v-if="phase === 'interpreting'" type="button" class="btn min-h-11" aria-keyshortcuts="Space" @click="stopSimultaneous(false)">
+              <Pause :size="16" aria-hidden="true" />暂停同传<kbd class="key" aria-hidden="true">Space</kbd>
+            </button>
+            <button v-if="live || (phase === 'paused' && segments.length)" type="button" class="btn min-h-11 recording-action"
+              aria-keyshortcuts="Enter" :disabled="importing" @click="live ? stopSimultaneous(true) : finish()">
+              <Square :size="15" aria-hidden="true" />结束并复盘<kbd class="key" aria-hidden="true">Enter</kbd>
+            </button>
+            <template v-if="phase === 'unsaved'">
+              <button type="button" class="btn-primary" @click="retrySimultaneous"><RotateCcw :size="15" />重试保存</button>
+              <button type="button" class="btn-danger" @click="discardRecording">放弃未保存的录音</button>
+            </template>
+            <button v-if="phase === 'completed'" type="button" class="btn-primary" @click="emit('review')">进入同传复盘<ChevronRight :size="16" /></button>
+          </div>
+          <div v-else class="console-actions">
             <button v-if="phase === 'playing'" type="button" class="btn-primary min-h-11" aria-label="暂停并开始口译" aria-keyshortcuts="Space" title="暂停原文并开始口译录音（Space）" @click="manualCut"><Mic :size="17" />暂停并开始口译<kbd class="key ml-1">Space</kbd></button>
             <button v-if="phase === 'playing'" type="button" class="btn min-h-11" title="暂停原文播放" @click="pause"><Pause :size="16" />暂停播放</button>
             <button v-if="phase === 'recording'" type="button" class="btn recording-action min-h-11" :aria-label="segmentEnd >= duration ? '保存录音并进入复盘' : '结束本段并播放下一段'" aria-keyshortcuts="Enter" :title="segmentEnd >= duration ? '保存录音并进入复盘（Enter）' : '结束本段录音并播放下一段（Enter）'" @click="saveRecording"><Square :size="15" />{{ segmentEnd >= duration ? '保存录音并进入复盘' : '结束本段并播放下一段' }}<kbd class="key ml-1">Enter</kbd></button>
@@ -595,7 +806,7 @@ onBeforeUnmount(() => {
           </div>
 
           <div v-if="phase !== 'completed'" class="console-options">
-            <label class="flex cursor-pointer items-center gap-1.5"><input v-model="beep" type="checkbox" :disabled="locked"><Volume2 :size="14" />提示音</label>
+            <label v-if="!simultaneous" class="flex cursor-pointer items-center gap-1.5"><input v-model="beep" type="checkbox" :disabled="locked"><Volume2 :size="14" />提示音</label>
             <label class="flex cursor-pointer items-center gap-1.5"><input v-model="denoise" type="checkbox" :disabled="!editable">麦克风降噪</label>
           </div>
         </section>
@@ -622,7 +833,7 @@ onBeforeUnmount(() => {
 .studio-segment-count { color: rgb(var(--text-tertiary)); }
 .studio-console { min-width: 0; overflow: hidden; border: 1px solid rgb(var(--separator)); border-radius: 24px; background: rgb(var(--bg-surface)); box-shadow: 0 12px 40px rgb(var(--text-primary) / .035); }
 .studio-console[data-state='playing'] { border-color: rgb(var(--accent) / .38); }
-.studio-console[data-state='recording'] { border-color: rgb(var(--danger) / .38); }
+.studio-console:is([data-state='recording'], [data-state='interpreting'], [data-state='tail']) { border-color: rgb(var(--danger) / .38); }
 .console-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 18px 24px; border-bottom: 1px solid rgb(var(--separator)); }
 .mode-switch { display: flex; gap: 2px; padding: 3px; border-radius: 10px; background: rgb(var(--bg-window)); border: 1px solid rgb(var(--separator) / .7); }
 .mode-btn { min-height: 32px; border: 1px solid transparent; border-radius: 7px; color: rgb(var(--text-secondary)); padding: 5px 10px; font-size: var(--type-meta); font-weight: 500; transition: background-color .15s, color .15s; }
@@ -652,7 +863,7 @@ onBeforeUnmount(() => {
 .cue-remove:not(:disabled):hover { background: rgb(var(--accent) / .1); }
 .console-control { display: flex; min-height: 290px; flex-direction: column; align-items: center; justify-content: center; gap: 16px; padding: 28px 24px 32px; border-top: 1px solid rgb(var(--separator)); background: rgb(var(--bg-window) / .54); text-align: center; transition: background-color .3s; }
 .studio-console[data-state='playing'] .console-control { background: rgb(var(--accent) / .045); }
-.studio-console[data-state='recording'] .console-control { background: rgb(var(--danger) / .045); }
+.studio-console:is([data-state='recording'], [data-state='interpreting'], [data-state='tail']) .console-control { background: rgb(var(--danger) / .045); }
 .console-eyebrow { color: rgb(var(--text-tertiary)); font-size: var(--type-meta); font-weight: 500; letter-spacing: .08em; }
 .console-status { display: flex; align-items: center; gap: 12px; min-height: 32px; }
 .console-status-title { color: rgb(var(--text-primary)); font-size: var(--type-title); font-weight: 600; letter-spacing: -.025em; }
@@ -669,7 +880,22 @@ onBeforeUnmount(() => {
 .recording-action:not(:disabled):hover { background: rgb(var(--danger) / .07); }
 .console-options { display: flex; flex-wrap: wrap; justify-content: center; gap: 20px; margin-top: 4px; color: rgb(var(--text-secondary)); font-size: var(--type-meta); }
 .console-actions .key { min-width: 36px; margin-left: 6px; font-size: var(--type-meta); line-height: 1.25; }
+.console-actions .btn-primary .key { background: rgb(255 255 255 / .14); border-color: rgb(255 255 255 / .32); color: inherit; box-shadow: none; }
 .studio-import { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-top: 20px; padding: 12px 2px; }
+@media (min-width: 800px) {
+  .sim-studio .waveform-layout:has(video) { grid-template-columns: minmax(190px, 1fr) minmax(0, 2fr); }
+}
+@media (max-height: 820px) {
+  .sim-studio { padding-top: 14px; }
+  .sim-studio .page-toolbar { margin-bottom: 12px; }
+  .sim-studio .console-toolbar { padding-block: 10px; }
+  .sim-studio .waveform-layout { padding-block: 12px; }
+  .sim-studio .source-video { max-height: 180px; }
+  .sim-studio .source-range { margin-top: 6px; }
+  .sim-studio .console-control { min-height: 190px; padding-block: 14px; gap: 8px; }
+  .sim-studio .console-eyebrow { display: none; }
+  .sim-studio .console-options { margin-top: 0; }
+}
 @keyframes recording-pulse { 0% { box-shadow: 0 0 0 1px rgb(var(--danger) / .2); } 80%, 100% { box-shadow: 0 0 0 9px rgb(var(--danger) / 0); } }
 @media (max-width: 640px) { .studio-console { border-radius: 18px; } .console-toolbar { padding: 16px; } .waveform-layout { padding: 20px 16px 16px; } .cue-tools { padding-inline: 16px; } .console-control { min-height: 280px; padding: 24px 16px; } .recording-meter { gap: 12px; } }
 @media (prefers-reduced-motion: reduce) { .recording-dot { animation: none; box-shadow: 0 0 0 5px rgb(var(--danger) / .08); } .meter-bars span, .console-control, .mode-btn { transition: none; } }

@@ -12,7 +12,7 @@
     <key>NSHighResolutionCapable</key><true/>
     <key>LSMinimumSystemVersion</key><string>12.0</string>
     <key>LSEnvironment</key><dict><key>PATH</key><string>/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin</string></dict>
-    <key>NSMicrophoneUsageDescription</key><string>录制交替传译练习中的译文片段。</string>
+    <key>NSMicrophoneUsageDescription</key><string>使用麦克风录制交替传译或同声传译练习中的译文，供回听和识别。</string>
     <key>NSLocalNetworkUsageDescription</key><string>在本机播放练习音视频，也可连接你配置的局域网诊断模型。</string>
     <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
 </dict>

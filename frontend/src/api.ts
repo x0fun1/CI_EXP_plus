@@ -1,9 +1,13 @@
 export type SessionStatus = 'draft' | 'practicing' | 'completed'
+export type PracticeMode = 'consecutive' | 'simultaneous'
+export type ListeningMode = 'stereo' | 'source' | 'target'
+export const practiceLabel = { consecutive: '交传', simultaneous: '同传' } as const
 export type ASRState = 'pending' | 'processing' | 'done' | 'failed'
 export type Protocol = 'openai' | 'openai_responses' | 'anthropic' | 'gemini' | 'ollama'
 
 export interface Session {
   id: string
+  practiceMode: PracticeMode
   materialId: string
   title: string
   mediaPath: string
@@ -173,9 +177,10 @@ export interface AIFeedback {
 interface Services {
   SessionService: {
     PickMedia(): Promise<string>
-    CreateSession(path: string): Promise<Session>
-    CreateSessionFromMaterial(materialID: string): Promise<Session>
-    RestartPractice(sessionID: string): Promise<Session>
+    CreateSessionInMode(path: string, mode: PracticeMode): Promise<Session>
+    CreateSessionFromMaterialInMode(materialID: string, mode: PracticeMode): Promise<Session>
+    RestartPracticeInMode(sessionID: string, mode: PracticeMode): Promise<Session>
+    SetDraftPracticeMode(sessionID: string, mode: PracticeMode): Promise<Session>
     ListSessions(): Promise<SessionSummary[]>
     DeleteSession(id: string): Promise<void>
     FinishSession(id: string): Promise<Session>
@@ -222,6 +227,8 @@ interface Services {
     AutoMarkCuePoints(sessionID: string): Promise<number[]>
     CancelAutoMarkCuePoints(sessionID: string): Promise<void>
     SaveRecording(sessionID: string, start: number, end: number, wav: string): Promise<Segment>
+    SaveSimultaneousRecording(sessionID: string, start: number, end: number, wav: string): Promise<Segment>
+    SetSimultaneousCapturePending(pending: boolean): Promise<void>
     RecordingURL(id: string): Promise<string>
   }
   ASRModelManager: {
@@ -237,6 +244,7 @@ interface Services {
     CancelFFmpegDownload(): Promise<void>
   }
   ReviewService: {
+    SimultaneousURL(sessionID: string, kind: ListeningMode): Promise<string>
     ProcessSessionForReview(sessionID: string): Promise<void>
     GetReviewProgress(sessionID: string): Promise<ReviewProgress>
     CancelReviewProcessing(): Promise<void>
@@ -259,6 +267,7 @@ interface Services {
     ExportAudio(sessionID: string, format: 'mp3' | 'wav'): Promise<string>
     ExportMarkdown(sessionID: string): Promise<string>
     ExportMergedAudio(sessionID: string): Promise<string>
+    ExportSimultaneousAudio(sessionID: string, layout: 'stereo' | 'split'): Promise<string>
   }
 }
 
@@ -271,12 +280,13 @@ declare global {
       OnFileDropOff(): void
       WindowSetDarkTheme(): void
       WindowSetLightTheme(): void
+      Quit(): void
     }
   }
 }
 
 export function services(): Services {
-  if (!window.go?.service) throw new Error('请从 Wails 桌面应用打开交传练习室。')
+  if (!window.go?.service) throw new Error('请从 Wails 桌面应用打开口译练习室。')
   return window.go.service
 }
 

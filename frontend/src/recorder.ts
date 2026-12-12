@@ -1,5 +1,10 @@
 const rate = 16000
 
+export interface Capture {
+  chunks: Float32Array[]
+  sampleRate: number
+}
+
 export class Microphone {
   private context?: AudioContext
   private stream?: MediaStream
@@ -75,8 +80,9 @@ export class Microphone {
     volume.disconnect()
   }
 
-  start() {
+  start(disconnected?: () => void) {
     if (!this.node || !this.stream?.active) throw new Error('麦克风已断开，请连接设备后重试。')
+    for (const input of this.stream.getAudioTracks()) input.onended = disconnected ?? null
     this.chunks = []
     this.node.port.postMessage('start')
   }
@@ -89,51 +95,68 @@ export class Microphone {
     return Math.min(1, Math.sqrt(sum / this.meter.length) * 5)
   }
 
-  async stop(): Promise<Blob> {
+  // Drain only complete, exact windows. A partially consumed worklet block is
+  // retained for the next window so a checkpoint never drops or repeats audio.
+  takeWindow(durationMs: number): Capture | undefined {
+    if (!this.context) return
+    const sampleRate = this.context.sampleRate
+    const samples = Math.round(durationMs * sampleRate / 1000)
+    let available = 0
+    for (const [i, block] of this.chunks.entries()) {
+      if (available + block.length < samples) {
+        available += block.length
+        continue
+      }
+      const used = samples - available
+      const chunks = this.chunks.splice(0, i + 1)
+      if (used < block.length) {
+        chunks[i] = block.subarray(0, used)
+        this.chunks.unshift(block.subarray(used))
+      }
+      return { chunks, sampleRate }
+    }
+  }
+
+  async stopCaptureBuffer(): Promise<Capture> {
     const node = this.node
     const context = this.context
     if (!node || !context) throw new Error('没有可保存的录音。')
     await new Promise<void>((resolve, reject) => {
       const timeout = window.setTimeout(() => {
         this.stopCapture = undefined
+        this.stopInputs()
         reject(new Error('麦克风未响应，请重试停止录音。'))
       }, 3500)
       this.stopCapture = () => { window.clearTimeout(timeout); this.stopCapture = undefined; resolve() }
       node.port.postMessage('stop')
     })
-    const count = this.chunks.reduce((total, chunk) => total + chunk.length, 0)
-    if (!count) throw new Error('没有采集到音频，请重新开始本段录音。')
-    const sampleRate = context.sampleRate
-    let signal: Float32Array
-    if (sampleRate === rate) {
-      const merged = new Float32Array(count)
-      let cursor = 0
-      for (const chunk of this.chunks) { merged.set(chunk, cursor); cursor += chunk.length }
-      signal = merged
-    } else {
-      const offline = new OfflineAudioContext(1, Math.max(1, Math.round(count * rate / sampleRate)), rate)
-      const input = offline.createBuffer(1, count, sampleRate)
-      let cursor = 0
-      const data = input.getChannelData(0)
-      for (const chunk of this.chunks) { data.set(chunk, cursor); cursor += chunk.length }
-      const source = offline.createBufferSource()
-      source.buffer = input
-      source.connect(offline.destination)
-      source.start()
-      signal = (await offline.startRendering()).getChannelData(0)
-    }
+    const chunks = this.chunks
     this.chunks = []
-    return pcmWAV(signal)
+    return { chunks, sampleRate: context.sampleRate }
+  }
+
+  async stop(): Promise<Blob> {
+    return renderWAV(await this.stopCaptureBuffer())
+  }
+
+  private stopInputs() {
+    this.stream?.getTracks().forEach(track => {
+      track.onended = null
+      if (track.readyState !== 'ended') track.stop()
+    })
   }
 
   release() {
-    this.stream?.getTracks().forEach(track => track.stop())
+    this.stopInputs()
+    this.chunks = []
     this.node?.disconnect()
     this.node?.port.close()
     if (this.context && this.context.state !== 'closed') void this.context.close().catch(() => {})
     this.stream = undefined
     this.node = undefined
     this.context = undefined
+    this.analyser = undefined
+    this.meter = undefined
   }
 
   destroy() {
@@ -141,6 +164,32 @@ export class Microphone {
     this.release()
     this.chunks = []
   }
+}
+
+// Render at native speed. The final window ends at the source clock boundary,
+// trimming or padding the last few samples without changing the speaker's pitch.
+export async function renderWAV({ chunks, sampleRate }: Capture, durationMs?: number) {
+  const count = chunks.reduce((total, chunk) => total + chunk.length, 0)
+  if (!count) throw new Error('没有采集到音频，请检查麦克风后重试。')
+  const length = durationMs === undefined ? Math.max(1, Math.round(count * rate / sampleRate)) : durationMs * (rate / 1000)
+  if (sampleRate === rate && count === length) {
+    const merged = new Float32Array(count)
+    copyChunks(chunks, merged)
+    return pcmWAV(merged)
+  }
+  const offline = new OfflineAudioContext(1, length, rate)
+  const input = offline.createBuffer(1, count, sampleRate)
+  copyChunks(chunks, input.getChannelData(0))
+  const source = offline.createBufferSource()
+  source.buffer = input
+  source.connect(offline.destination)
+  source.start()
+  return pcmWAV((await offline.startRendering()).getChannelData(0))
+}
+
+function copyChunks(chunks: Float32Array[], output: Float32Array) {
+  let cursor = 0
+  for (const chunk of chunks) { output.set(chunk, cursor); cursor += chunk.length }
 }
 
 function pcmWAV(signal: Float32Array) {

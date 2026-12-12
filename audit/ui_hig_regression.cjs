@@ -43,13 +43,14 @@ async (page) => {
     const source = silentWav(12000), target = silentWav(1200)
     window.go = { service: {
       SessionService: {
+        CancelWaveform: async () => {},
         ListSessions: async () => location.search.includes('ui-hig-empty=1') ? [] : [session],
         DeleteSession: async () => {},
-        CreateSessionFromMaterial: async () => ({ ...session, id: 'fresh-session', status: 'draft', segmentCount: 0 }),
-        RestartPractice: async () => ({ ...session, id: 'fresh-session', status: 'draft', segmentCount: 0 }),
+        CreateSessionFromMaterialInMode: async (_id, practiceMode) => ({ ...session, practiceMode, id: 'fresh-session', status: 'draft', segmentCount: 0 }),
+        RestartPracticeInMode: async (_id, practiceMode) => ({ ...session, practiceMode, id: 'fresh-session', status: 'draft', segmentCount: 0 }),
         ListMaterialsAndFolders: async () => ({ folder: null, folders: tree, materials: [material], trashCount: 1 }),
         PickMedia: async () => '',
-        CreateSession: async () => session,
+        CreateSessionInMode: async (_path, practiceMode) => ({ ...session, practiceMode }),
         Waveform: async () => Array.from({ length: 500 }, (_, index) => Math.sin(index / 4) * .6),
         SourceURL: async () => source, CompatibleSource: async () => source,
       },

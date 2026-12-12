@@ -40,20 +40,41 @@ type waveformTask struct {
 
 func (s *SessionService) PickMedia() (string, error) {
 	return runtime.OpenFileDialog(s.w.wails, runtime.OpenDialogOptions{
-		Title:   "选择交替传译练习素材",
+		Title:   "选择口译练习素材",
 		Filters: []runtime.FileFilter{{DisplayName: "音频和视频", Pattern: mediaPatterns}},
 	})
 }
 
 func (s *SessionService) CreateSession(path string) (model.Session, error) {
+	return s.CreateSessionInMode(path, model.Consecutive)
+}
+
+func checkPracticeMode(mode string) error {
+	if mode != model.Consecutive && mode != model.Simultaneous {
+		return errors.New("请选择交替传译或同声传译")
+	}
+	return nil
+}
+
+func (s *SessionService) CreateSessionInMode(path, mode string) (model.Session, error) {
+	if err := checkPracticeMode(mode); err != nil {
+		return model.Session{}, err
+	}
 	material, err := NewMaterialService(s.w).ImportMaterial(path, "")
 	if err != nil {
 		return model.Session{}, err
 	}
-	return s.CreateSessionFromMaterial(material.ID)
+	return s.CreateSessionFromMaterialInMode(material.ID, mode)
 }
 
 func (s *SessionService) CreateSessionFromMaterial(materialID string) (model.Session, error) {
+	return s.CreateSessionFromMaterialInMode(materialID, model.Consecutive)
+}
+
+func (s *SessionService) CreateSessionFromMaterialInMode(materialID, mode string) (model.Session, error) {
+	if err := checkPracticeMode(mode); err != nil {
+		return model.Session{}, err
+	}
 	s.w.files.Lock()
 	defer s.w.files.Unlock()
 	ctx := s.w.ctx
@@ -79,11 +100,22 @@ func (s *SessionService) CreateSessionFromMaterial(materialID string) (model.Ses
 		title = material.Name
 	}
 	return createPracticeSession(ctx, tx, model.Session{
-		Title: title, MaterialID: material.ID, MediaPath: path, MediaType: material.MediaType, DurationMs: material.DurationMs,
+		Title: title, MaterialID: material.ID, MediaPath: path, MediaType: material.MediaType, DurationMs: material.DurationMs, PracticeMode: mode,
 	}, cues)
 }
 
 func (s *SessionService) RestartPractice(sessionID string) (model.Session, error) {
+	return s.restartPractice(sessionID, "")
+}
+
+func (s *SessionService) RestartPracticeInMode(sessionID, mode string) (model.Session, error) {
+	if err := checkPracticeMode(mode); err != nil {
+		return model.Session{}, err
+	}
+	return s.restartPractice(sessionID, mode)
+}
+
+func (s *SessionService) restartPractice(sessionID, mode string) (model.Session, error) {
 	if !validID(sessionID) {
 		return model.Session{}, errors.New("练习编号无效")
 	}
@@ -101,6 +133,9 @@ func (s *SessionService) RestartPractice(sessionID string) (model.Session, error
 	}
 	if source.Status != "completed" {
 		return model.Session{}, errors.New("只有已完成的练习可以重新练习")
+	}
+	if mode != "" {
+		source.PracticeMode = mode
 	}
 	var cues sql.NullString
 	unavailable := errors.New("原声文件已不在本机，无法重新练习")
@@ -144,8 +179,8 @@ func createPracticeSession(ctx context.Context, tx *sql.Tx, source model.Session
 	if source.MaterialID != "" {
 		storedSource = "" // The material identity, not its previous location, is durable.
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO sessions (id,title,media_path,media_type,duration_ms,material_id,cue_points_json)
-		VALUES (?,?,?,?,?,?,?)`, id, source.Title, storedSource, source.MediaType, source.DurationMs, source.MaterialID, cues); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO sessions (id,title,media_path,media_type,duration_ms,material_id,cue_points_json,practice_mode)
+		VALUES (?,?,?,?,?,?,?,?)`, id, source.Title, storedSource, source.MediaType, source.DurationMs, source.MaterialID, cues, source.PracticeMode); err != nil {
 		return model.Session{}, err
 	}
 	session, err := db.Session(ctx, tx, id)
@@ -157,6 +192,30 @@ func createPracticeSession(ctx context.Context, tx *sql.Tx, source model.Session
 	}
 	session.MediaPath = source.MediaPath
 	return session, nil
+}
+
+// A draft may switch modes without duplicating the material or losing preset cues.
+// The first recording permanently fixes the meaning of its time intervals.
+func (s *SessionService) SetDraftPracticeMode(id, mode string) (model.Session, error) {
+	if !validID(id) {
+		return model.Session{}, errors.New("练习编号无效")
+	}
+	if err := checkPracticeMode(mode); err != nil {
+		return model.Session{}, err
+	}
+	s.w.files.Lock()
+	defer s.w.files.Unlock()
+	result, err := s.w.db.ExecContext(s.w.ctx, `UPDATE sessions SET practice_mode=?,updated_at=CURRENT_TIMESTAMP
+		WHERE id=? AND status='draft' AND NOT EXISTS (SELECT 1 FROM segments WHERE session_id=?)`, mode, id, id)
+	if err != nil {
+		return model.Session{}, err
+	}
+	if count, err := result.RowsAffected(); err != nil {
+		return model.Session{}, err
+	} else if count != 1 {
+		return model.Session{}, errors.New("只有尚未录音的练习可以切换模式")
+	}
+	return s.GetSession(id)
 }
 
 func (s *SessionService) GetSession(id string) (model.Session, error) {

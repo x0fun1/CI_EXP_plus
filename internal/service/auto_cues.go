@@ -106,6 +106,9 @@ func (s *SegmentService) autoGenerateCuePoints(ctx context.Context, sessionID st
 	if session.DurationMs <= 0 {
 		return nil, errors.New("原声时长无效，无法自动打点")
 	}
+	if session.PracticeMode == model.Simultaneous {
+		return nil, errors.New("同传练习不使用交传打点")
+	}
 	if session.MaterialID != "" && !validID(session.MaterialID) {
 		return nil, errors.New("素材编号无效")
 	}
@@ -188,7 +191,7 @@ func (s *SegmentService) commitAutoCuePoints(ctx context.Context, session model.
 	if err != nil {
 		return nil, missing(err, "练习")
 	}
-	if current.MaterialID != session.MaterialID || current.DurationMs != session.DurationMs {
+	if current.MaterialID != session.MaterialID || current.DurationMs != session.DurationMs || current.PracticeMode != session.PracticeMode {
 		return nil, errors.New("练习素材在自动打点期间发生变化，请重新尝试")
 	}
 	if session.MaterialID != "" {

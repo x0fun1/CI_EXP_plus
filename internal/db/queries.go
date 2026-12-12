@@ -18,7 +18,7 @@ type Reader interface {
 
 const sessionColumns = `s.id,s.title,
 	CASE WHEN s.material_id='' THEN s.media_path ELSE COALESCE(NULLIF(m.stored_path,''),m.legacy_external_path,'') END,
-	s.media_type,s.duration_ms,s.status,s.created_at,s.updated_at,s.material_id,s.merged_audio_path`
+	s.media_type,s.duration_ms,s.status,s.created_at,s.updated_at,s.material_id,s.merged_audio_path,s.practice_mode`
 const sessionTables = ` FROM sessions s LEFT JOIN materials m ON m.id=s.material_id`
 const segmentColumns = `id,session_id,seq_index,source_start_ms,source_end_ms,
 	COALESCE(source_text,''),COALESCE(target_audio_path,''),COALESCE(target_duration_ms,0),
@@ -30,7 +30,7 @@ const ProfileColumns = `id,name,protocol,base_url,COALESCE(api_key,''),model_nam
 const TemplateColumns = `id,name,system_prompt,user_prompt_template,COALESCE(is_default,0)`
 
 func sessionFields(v *model.Session) []any {
-	return []any{&v.ID, &v.Title, &v.MediaPath, &v.MediaType, &v.DurationMs, &v.Status, &v.CreatedAt, &v.UpdatedAt, &v.MaterialID, &v.MergedAudioPath}
+	return []any{&v.ID, &v.Title, &v.MediaPath, &v.MediaType, &v.DurationMs, &v.Status, &v.CreatedAt, &v.UpdatedAt, &v.MaterialID, &v.MergedAudioPath, &v.PracticeMode}
 }
 
 func Session(ctx context.Context, q Reader, id string) (model.Session, error) {

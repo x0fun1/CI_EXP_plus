@@ -12,15 +12,20 @@ async (page) => {
     if (!mode) return
     localStorage.setItem('beep', 'off')
     const createdAt = '2026-01-01T00:00:00Z'
-    const durationMs = 16000
+    const sim = mode.startsWith('sim-')
+    const durationMs = mode === 'sim-tail' ? 2000 : sim ? 31000 : 16000
+    if (!sim) localStorage.setItem('practice-mode', 'consecutive')
     const old = {
-      id: 'playback-session', title: '播放交互合成素材', status: mode === 'review' ? 'completed' : 'draft',
+      id: 'playback-session', title: sim ? '年度经济论坛 · 开幕致辞' : '播放交互合成素材', status: mode === 'review' ? 'completed' : 'draft',
+      practiceMode: 'consecutive',
       segmentCount: mode === 'review' ? 2 : mode === 'continuation' ? 1 : 0,
       durationMs, mediaType: 'audio', mediaPath: 'synthetic.wav', materialId: 'synthetic', createdAt, updatedAt: createdAt,
     }
     const state = window.uiPlaybackState = {
       microphoneRequests: 0, sourceRequests: 0, saved: [], savedCues: [], inputSamples: [], autoCueCalls: 0, autoCueCancels: 0,
     }
+    const recorded = []
+    if (sim) Object.assign(state, { exports: [], channels: [], activeInputs: 0, writeAttempts: 0 })
     const part = (id, index, start, end, targetDurationMs = 2100) => ({
       id, sessionId: old.id, seqIndex: index, sourceStartMs: start, sourceEndMs: end,
       sourceText: `合成原文 ${index}`, targetText: `合成译文 ${index}`,
@@ -53,25 +58,57 @@ async (page) => {
         state.microphoneRequests++
         const context = new AudioContext()
         const destination = context.createMediaStreamDestination()
-        const signal = context.createConstantSource()
-        signal.offset.value = 0
+        const signal = context.createOscillator()
+        signal.frequency.value = sim ? 600 : 0
         signal.connect(destination)
         signal.start()
         await context.resume()
+        if (sim) {
+          state.activeInputs++
+          const mic = destination.stream.getAudioTracks()[0]
+          const stop = mic.stop.bind(mic)
+          mic.stop = () => { state.activeInputs--; stop(); void context.close() }
+        }
         return destination.stream
       },
     })
     window.go = { service: {
       SessionService: {
         ListSessions: async () => [old],
+        CancelWaveform: async () => {},
+        SetDraftPracticeMode: async (_id, practiceMode) => { old.practiceMode = practiceMode; return { ...old } },
+        CreateSessionFromMaterialInMode: async (_id, practiceMode) => { old.practiceMode = practiceMode; return { ...old } },
+        RestartPracticeInMode: async (_id, practiceMode) => ({ ...old, id: 'new', practiceMode, status: 'draft' }),
+        FinishSession: async () => { old.status = 'completed'; return { ...old } },
         SourceURL: async () => { state.sourceRequests++; return source },
         CompatibleSource: async () => source,
         Waveform: async () => Array.from({ length: 4000 }, (_, index) => Math.sin(index / 7) * .8),
       },
+      MaterialService: {
+        ListMaterialsAndFolders: async () => ({ folders: [], materials: [{ id: old.materialId, name: old.title, durationMs, mediaType: 'audio', sizeBytes: 5000, createdAt }], trashCount: 0 }),
+        ListFolderTree: async () => [], MaterialSortOrder: async () => 'asc',
+      },
       SegmentService: {
-        ListSegments: async () => mode === 'review' ? reviewParts : mode === 'continuation' ? [part('completed-a', 1, 0, 5000)] : [],
-        GetCuePoints: async () => mode === 'preset' || mode === 'cue-edit' ? [4000, 9000] : [],
+        ListSegments: async id => id === 'new' ? [] : mode === 'review' ? reviewParts : mode === 'continuation' ? [part('completed-a', 1, 0, 5000)] : recorded,
+        GetCuePoints: async () => sim ? [250, 800] : mode === 'preset' || mode === 'cue-edit' ? [4000, 9000] : [],
+        SaveSimultaneousRecording: async (_id, start, end, wav) => {
+          state.writeAttempts++
+          if (mode === 'sim-retry' && state.writeAttempts === 1) throw new Error('合成写入故障')
+          const bytes = Uint8Array.from(atob(wav), value => value.charCodeAt(0))
+          const view = new DataView(bytes.buffer)
+          let peak = 0
+          for (let i = 44; i < bytes.length; i += 2) peak = Math.max(peak, Math.abs(view.getInt16(i, true)))
+          const ms = view.getUint32(40, true) / 32
+          state.saved.push({ start, end, ms, peak, channels: view.getUint16(22, true), rate: view.getUint32(24, true), paused: document.querySelector('audio').paused })
+          const item = part('recorded-' + start, recorded.length + 1, start, end, ms)
+          recorded.push(item)
+          target.set(item.id, silentWav(ms))
+          old.status = end === durationMs ? 'completed' : 'practicing'
+          old.segmentCount = recorded.length
+          return item
+        },
         SetCuePoints: async (_id, points) => { state.savedCues = [...points]; return points },
+        SetSimultaneousCapturePending: async value => { state.guard = value },
         AutoGenerateCuePoints: async () => {
           state.autoCueCalls++
           await new Promise(resolve => setTimeout(resolve, 260))
@@ -86,9 +123,13 @@ async (page) => {
       },
       ConfigService: { ListLLMProfiles: async () => [], ListPromptTemplates: async () => [] },
       ASRModelManager: { ListASRModels: async () => [] },
+      ExportService: {
+        ExportSimultaneousAudio: async (_id, layout) => { state.exports.push(layout); return 'test/' + layout },
+      },
       ReviewService: {
+        SimultaneousURL: async (_id, kind) => { state.channels.push(kind); return silentWav(recorded.reduce((n, s) => n + s.targetDurationMs, 0)) },
         CancelReviewProcessing: async () => {},
-        GetReviewProgress: async () => ({ sessionId: old.id, stage: 'completed', percent: 100, completedSegments: 2, totalSegments: 2 }),
+        GetReviewProgress: async () => ({ sessionId: old.id, mergedAudioPath: sim ? 'ready.wav' : '', stage: 'completed', percent: 100, completedSegments: 2, totalSegments: 2 }),
       },
     } }
     window.runtime = {
@@ -339,6 +380,124 @@ async (page) => {
     assert(Math.abs(after.currentTime - before.currentTime) < .01 && Number(await range.inputValue()) === 0, `Adding a cue also moved the source start: ${JSON.stringify({ before, after })}`)
     return { before, after, cueCount: await page.locator('[aria-label^="删除打点"]').count() }
   })
+
+  const shot = name => page.screenshot({ path: 'output/playwright/simultaneous/' + name + '.png', animations: 'disabled' })
+  const live = () => phase('同传录音中').waitFor()
+  async function simStudio(scenario) {
+    await page.goto(origin + '/?ui-playback=' + scenario)
+    await button('同传').click()
+    await page.getByRole('region', { name: '历史练习' }).getByRole('button', { name: '开始练习', exact: true }).click()
+    await phase('准备开始同传').waitFor()
+  }
+  function validCapture(clip) {
+    assert(clip.rate === 16000 && clip.channels === 1 && clip.peak > 2000, 'Mic signal missing or malformed: ' + JSON.stringify(clip))
+    assert(clip.start < clip.end && clip.ms >= clip.end - clip.start, 'Recording is shorter than its timeline')
+  }
+  await check('Global mode survives reload, follows library starts and protects live capture', async () => {
+    await page.goto(origin + '/?ui-playback=sim-library')
+    await button('同传').click()
+    await page.reload()
+    await phase('新建同传练习').waitFor()
+    await button('素材库').click()
+    await button('开始练习').click()
+    await phase('准备开始同传').waitFor()
+    await button('交传').click()
+    await button('定位打点 1').waitFor()
+    await button('同传').click()
+    await phase('准备开始同传').waitFor()
+    assert(!await button('预设打点').count() && !await button('定位打点 1').count(), 'Consecutive cues leaked into simultaneous mode')
+    await shot('ready')
+    await page.setViewportSize({ width: 860, height: 660 })
+    if (await button('切换至深色外观').count()) await button('切换至深色外观').click()
+    await button('开始同传').click()
+    await live()
+    await page.waitForFunction(() => document.querySelector('.studio-page audio').currentTime > 1.1)
+    assert(await button('交传').isDisabled() && await button('工作台').isDisabled(), 'Mode or navigation enabled while recording')
+    assert(await page.getByRole('slider', { name: '原声进度' }).isDisabled(), 'Seeking could invalidate the recording timeline')
+    assert((await state()).activeInputs === 1 && !(await audioState(0)).paused, 'Playback and capture did not overlap')
+    const stopBox = await button('结束并复盘').boundingBox()
+    assert(stopBox && stopBox.y + stopBox.height <= 660, 'Live controls are below the smallest desktop viewport')
+    await shot('recording')
+    await page.keyboard.press('Space')
+    await phase('同传已暂停').waitFor()
+    const first = (await state()).saved[0]
+    validCapture(first)
+    assert(first.ms === first.end - first.start && first.end > 800 && (await state()).activeInputs === 0, 'Pause did not stop at the actual media clock')
+    await page.keyboard.press('Space')
+    await live()
+    await page.waitForFunction(end => document.querySelector('.studio-page audio').currentTime > end / 1000 + .9, first.end)
+    await page.keyboard.press('Enter')
+    await phase('同传复盘').waitFor()
+    await shot('review-compact')
+    await page.setViewportSize({ width: 1280, height: 900 })
+    await button('切换至浅色外观').click()
+    const clips = (await state()).saved
+    assert((await state()).guard === false, 'Window close guard remained active after saving')
+    assert(clips.length === 2 && clips[1].start === first.end && clips[1].ms === clips[1].end - first.end, 'Pause/resume changed alignment')
+    validCapture(clips[1])
+    await button('播放同步回听').click()
+    await button('暂停同步回听').waitFor()
+    const slider = page.getByRole('slider', { name: '同步回听进度' })
+    await dragRange(slider, .12, .34)
+    const time = await audioState(0)
+    await button('仅译文').click()
+    await page.waitForFunction(() => !document.querySelector('audio').paused && window.uiPlaybackState.channels.at(-1) === 'target')
+    const next = await audioState(0)
+    assert(Math.abs(next.currentTime - time.currentTime) < .4, 'Changing channels restarted playback')
+    await button('仅原文').click()
+    await page.waitForFunction(() => !document.querySelector('audio').paused && window.uiPlaybackState.channels.at(-1) === 'source')
+    await button('回听片段 1 译文').click()
+    await button('暂停回听').waitFor()
+    assert((await audioState(0)).paused, 'Full mix overlapped segment playback')
+    await button('双声道').click()
+    await button('播放同步回听').click()
+    await page.waitForFunction(() => !document.querySelector('audio').paused)
+    assert((await audioState(2)).paused, 'A segment overlapped full playback')
+    await button('暂停同步回听').click()
+    await shot('review')
+    for (const name of [/双声道 WAV/, /原文与译文分轨/]) {
+      await page.locator('.export-menu summary').click()
+      if (name.source.includes('双声道')) await shot('exports')
+      await page.getByRole('button', { name }).click()
+    }
+    assert((await state()).exports.join() === 'stereo,split', 'Incorrect export binding or layout')
+    await button('交传').click()
+    await button('重新练习当前素材').click()
+    await phase('交传练习室').waitFor()
+    await button('定位打点 1').waitFor()
+    return await state()
+  })
+
+  await check('A failed simultaneous write can be retried and the microphone stops', async () => {
+    await simStudio('sim-retry')
+    await button('开始同传').click()
+    await live()
+    await page.waitForFunction(() => document.querySelector('audio').currentTime > .4)
+    await button('暂停同传').click()
+    await button('重试保存').waitFor()
+    assert((await state()).activeInputs === 0 && (await audioState(0)).paused, 'Save failure left mic or audio running')
+    await button('重试保存').click()
+    await phase('同传已暂停').waitFor()
+    const result = await state()
+    assert(result.saved.length === 1 && result.writeAttempts === 2, 'Retry did not save exactly one recording')
+    validCapture(result.saved[0])
+    await button('结束并复盘').click()
+    await phase('同传复盘').waitFor()
+    return result
+  })
+
+  await check('Natural end preserves the interpreting tail and releases the microphone', async () => {
+    await simStudio('sim-tail')
+    await button('开始同传').click()
+    await phase('原文已结束').waitFor()
+    assert((await audioState(0)).paused && (await state()).activeInputs === 1, 'Lost the interpreting tail')
+    await phase('同传复盘').waitFor()
+    const result = await state()
+    validCapture(result.saved[0])
+    assert(result.activeInputs === 0 && result.saved.length === 1 && result.saved[0].ms >= 6850 && result.saved[0].end === 2000, 'Tail lost its original boundary')
+    return result
+  })
+  await page.evaluate(() => localStorage.removeItem('practice-mode'))
 
   return { passed: results.every(item => item.pass), results }
 }

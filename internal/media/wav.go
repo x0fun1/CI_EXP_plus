@@ -105,16 +105,24 @@ func readWAVLayout(input io.ReaderAt, size int64) (WAVLayout, error) {
 }
 
 func WAVHeader(dataBytes uint32) [44]byte {
+	return pcmHeader(dataBytes, 1)
+}
+
+func StereoWAVHeader(dataBytes uint32) [44]byte {
+	return pcmHeader(dataBytes, 2)
+}
+
+func pcmHeader(dataBytes uint32, channels uint16) [44]byte {
 	var header [44]byte
 	copy(header[:4], "RIFF")
 	binary.LittleEndian.PutUint32(header[4:8], 36+dataBytes)
 	copy(header[8:16], "WAVEfmt ")
 	binary.LittleEndian.PutUint32(header[16:20], 16)
 	binary.LittleEndian.PutUint16(header[20:22], 1)
-	binary.LittleEndian.PutUint16(header[22:24], 1)
+	binary.LittleEndian.PutUint16(header[22:24], channels)
 	binary.LittleEndian.PutUint32(header[24:28], PCMRate)
-	binary.LittleEndian.PutUint32(header[28:32], PCMRate*PCMFrameBytes)
-	binary.LittleEndian.PutUint16(header[32:34], PCMFrameBytes)
+	binary.LittleEndian.PutUint32(header[28:32], PCMRate*PCMFrameBytes*uint32(channels))
+	binary.LittleEndian.PutUint16(header[32:34], PCMFrameBytes*channels)
 	binary.LittleEndian.PutUint16(header[34:36], 16)
 	copy(header[36:40], "data")
 	binary.LittleEndian.PutUint32(header[40:44], dataBytes)

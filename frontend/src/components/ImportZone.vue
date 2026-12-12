@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { ArrowUpFromLine, FolderOpen, LoaderCircle } from 'lucide-vue-next'
+import { practiceLabel, type PracticeMode } from '../api'
 
-defineProps<{ busy: boolean }>()
+defineProps<{ busy: boolean; practiceMode: PracticeMode }>()
 defineEmits<{ browse: [] }>()
 </script>
 
@@ -12,8 +13,8 @@ defineEmits<{ browse: [] }>()
       <ArrowUpFromLine v-else :size="23" :stroke-width="1.8" />
     </div>
     <div>
-      <h2 class="text-lg font-semibold tracking-tight">{{ busy ? '正在导入素材' : '新建交传练习' }}</h2>
-      <p v-if="!busy" class="muted mt-1.5">将音频或视频拖到这里，或从电脑中选择。</p>
+      <h2 class="text-lg font-semibold tracking-tight">{{ busy ? '正在导入素材' : '新建' + practiceLabel[practiceMode] + '练习' }}</h2>
+      <p v-if="!busy" class="muted mt-1.5">将音频或视频拖到这里，或从电脑中选择。{{ practiceMode === 'simultaneous' ? '开始后边听边录。' : '' }}</p>
     </div>
     <button type="button" class="btn-primary" :disabled="busy" @click="$emit('browse')">
       <FolderOpen :size="16" />选择文件

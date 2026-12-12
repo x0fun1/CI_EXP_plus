@@ -2,8 +2,14 @@ package model
 
 import "time"
 
+const (
+	Consecutive  = "consecutive"
+	Simultaneous = "simultaneous"
+)
+
 type Session struct {
 	ID              string    `json:"id" db:"id"`
+	PracticeMode    string    `json:"practiceMode" db:"practice_mode"`
 	MaterialID      string    `json:"materialId" db:"material_id"`
 	Title           string    `json:"title" db:"title"`
 	MediaPath       string    `json:"mediaPath" db:"media_path"`
