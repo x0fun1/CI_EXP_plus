@@ -77,7 +77,7 @@ func TestWaveformAndAutoCueAnalysisShareEnergyCache(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := w.db.Exec(`INSERT INTO materials (id,name,stored_path,media_type,duration_ms,size_bytes)
-		VALUES (?, 'pause.wav', ?, 'audio', 8800, ?)`, materialID, storedPath, int64(len(autoCueFixtureWAV()))); err != nil {
+		VALUES (?, 'pause.wav', ?, 'audio', 10800, ?)`, materialID, storedPath, int64(len(autoCueFixtureWAV()))); err != nil {
 		t.Fatal(err)
 	}
 	studio := NewSessionService(w)
@@ -281,12 +281,12 @@ func BenchmarkCachedAutoCueHour(b *testing.B) {
 
 func autoCueFixtureWAV() []byte {
 	const sampleRate = 8000
-	const durationMs = 8800
+	const durationMs = 10800
 	samples := int64(durationMs * sampleRate / 1000)
 	pcm := make([]byte, int(samples*2))
 	for sample := int64(0); sample < samples; sample++ {
 		atMs := sample * 1000 / sampleRate
-		if atMs < 4000 || atMs >= 4800 {
+		if atMs < 4000 || atMs >= 6800 {
 			value := int16(math.Sin(2*math.Pi*440*float64(sample)/sampleRate) * 9000)
 			binary.LittleEndian.PutUint16(pcm[sample*2:sample*2+2], uint16(value))
 		}

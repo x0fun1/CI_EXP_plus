@@ -145,7 +145,7 @@ func rmsFrames(pcm []byte) []int8 {
 func SilenceCuePoints(energy []int8, durationMs int64) []int64 {
 	const frameMs = int64(20)
 	const minimumVoiceFrames = 6
-	const minimumPauseFrames = 30
+	const minimumPauseFrames = 100
 	const minimumCueMs = int64(3000)
 
 	if len(energy) < minimumVoiceFrames*2 || durationMs <= 0 {
@@ -155,7 +155,7 @@ func SilenceCuePoints(energy []int8, durationMs int64) []int64 {
 	for _, level := range energy {
 		histogram[int(max(-127, min(0, level)))+127]++
 	}
-	percentile := max(0, len(energy)/5)
+	percentile := max(0, len(energy)/20)
 	noiseFloor := -127
 	for index, count := range histogram {
 		percentile -= count
@@ -164,7 +164,7 @@ func SilenceCuePoints(energy []int8, durationMs int64) []int64 {
 			break
 		}
 	}
-	threshold := max(-45, min(-30, noiseFloor+12))
+	threshold := max(-60, min(-48, noiseFloor+10))
 
 	active := make([]bool, len(energy))
 	for index, level := range energy {
