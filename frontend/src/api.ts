@@ -18,7 +18,7 @@ export interface Session {
   updatedAt: string
 }
 
-export interface SessionSummary extends Session { segmentCount: number }
+export interface SessionSummary extends Session { segmentCount: number; savedEndMs: number }
 export interface RecordingDraft { id: string; start: number; end: number; parts: number; samples: number }
 
 export interface Material {
@@ -51,6 +51,7 @@ export interface MaterialTrash {
 }
 
 export interface MaterialListing extends MaterialTrash {
+  activity?: Record<string, { count: number; last: string }>
   folder: MaterialFolder | null
   trashCount: number
 }

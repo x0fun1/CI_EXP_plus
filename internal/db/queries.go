@@ -49,7 +49,8 @@ func MaterialSessions(ctx context.Context, q Reader, id string) ([]model.Session
 
 func listSessions(ctx context.Context, q Reader, suffix string, args ...any) ([]model.SessionSummary, error) {
 	rows, err := q.QueryContext(ctx, `SELECT `+sessionColumns+`,
-		(SELECT COUNT(*) FROM segments WHERE session_id=s.id)`+sessionTables+suffix, args...)
+		(SELECT COUNT(*) FROM segments WHERE session_id=s.id),
+		COALESCE((SELECT source_end_ms FROM segments WHERE session_id=s.id ORDER BY seq_index DESC LIMIT 1),0)`+sessionTables+suffix, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -57,7 +58,7 @@ func listSessions(ctx context.Context, q Reader, suffix string, args ...any) ([]
 	out := []model.SessionSummary{}
 	for rows.Next() {
 		var s model.SessionSummary
-		if err := rows.Scan(append(sessionFields(&s.Session), &s.SegmentCount)...); err != nil {
+		if err := rows.Scan(append(sessionFields(&s.Session), &s.SegmentCount, &s.SavedEndMs)...); err != nil {
 			return nil, err
 		}
 		out = append(out, s)

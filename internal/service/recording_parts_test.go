@@ -231,8 +231,13 @@ func TestMaterialPracticeHistoryIsolation(t *testing.T) {
 	if _, err := studio.ListMaterialSessions(""); err == nil {
 		t.Fatal("grouped unrelated legacy sessions")
 	}
+	listing, err := NewMaterialService(w).ListMaterialsAndFolders("")
+	if err != nil || listing.Activity[material.ID].Count != 2 || listing.Activity[material.ID].Last == "" {
+		t.Fatalf("material activity included drafts or same-title files: %+v %v", listing.Activity, err)
+	}
 	rows, err := studio.ListMaterialSessions(material.ID)
-	if err != nil || len(rows) != 3 || rows[0].ID != third.ID || rows[1].ID != second.ID || rows[2].ID != first.ID || rows[1].SegmentCount != 1 {
+	if err != nil || len(rows) != 3 || rows[0].ID != third.ID || rows[1].ID != second.ID || rows[2].ID != first.ID || rows[1].SegmentCount != 1 ||
+		rows[0].SavedEndMs != 0 || rows[1].SavedEndMs != 3000 || rows[2].SavedEndMs != 3000 {
 		t.Fatalf("history %+v %v", rows, err)
 	}
 	if err := studio.DeleteSession(second.ID); err != nil {

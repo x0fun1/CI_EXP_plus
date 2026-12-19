@@ -28,10 +28,12 @@ const waveError = ref('')
 const segments = ref<Segment[]>([])
 const cues = ref<number[]>([])
 const cueTool = ref(false)
+const expandedCues = ref(true)
 const cueSaving = ref(false)
 const cueAnalysisLoading = ref(false)
 const cueAnalysisActive = ref(false)
 const cueMessage = ref('')
+const confirmation = ref<'replace' | 'clear' | 'discard'>('replace')
 const replaceCueDialog = ref<HTMLDialogElement>()
 const ending = ref(false)
 const compatible = ref(false)
@@ -201,7 +203,7 @@ function setupWave() {
   regions = Regions.create()
   wave = WaveSurfer.create({
     container: waveform.value, media: player.value, peaks: [peaks], duration: duration.value / 1000,
-    height: 140, barWidth: 2, barGap: 3, barRadius: 2, cursorWidth: 2,
+    height: 120, barWidth: 2, barGap: 3, barRadius: 2, cursorWidth: 2,
     ...waveformColors(),
     interact: canSeek.value, dragToSeek: canSeek.value ? { debounceTime: 0 } : false, plugins: [regions],
   })
@@ -264,13 +266,22 @@ function requestAutoMark() {
     void autoMarkCues()
     return
   }
+  askConfirmation('replace')
+}
+
+function askConfirmation(action: typeof confirmation.value) {
+  confirmation.value = action
   cueFocusReturn = document.activeElement instanceof HTMLElement ? document.activeElement : null
   replaceCueDialog.value?.showModal()
 }
 
-function confirmReplaceCues() {
-  replaceCueDialog.value?.close('replace')
-  void autoMarkCues()
+function confirmAction() {
+  replaceCueDialog.value?.close('confirmed')
+  if (confirmation.value === 'replace') void autoMarkCues()
+  else if (confirmation.value === 'clear') {
+    cueMessage.value = ''
+    void saveCues([])
+  } else void discardRecording()
 }
 
 function restoreCueFocus() {
@@ -677,7 +688,7 @@ async function finish() {
 }
 
 function shortcut(event: KeyboardEvent) {
-  if (event.isComposing || event.repeat || event.ctrlKey || event.metaKey || event.altKey || event.defaultPrevented ||
+  if (replaceCueDialog.value?.open || event.isComposing || event.repeat || event.ctrlKey || event.metaKey || event.altKey || event.defaultPrevented ||
     (event.target instanceof HTMLElement && event.target.closest('button,a,summary,input,select,textarea,dialog,[contenteditable]'))) return
   if (simultaneous.value) {
     if (event.code === 'Space' && (phase.value === 'interpreting' || editable.value)) {
@@ -753,9 +764,10 @@ onBeforeUnmount(() => {
 <template>
   <div class="page-wrap studio-page" :class="{ 'sim-studio': simultaneous }">
     <header class="page-toolbar">
-      <div>
+      <div class="flex flex-wrap items-center gap-3">
         <h1 class="type-title">{{ simultaneous ? '同传练习室' : '交传练习室' }}</h1>
-        <div class="muted type-caption mt-2 flex flex-wrap items-center gap-2.5"><span class="max-w-[60vw] truncate" :title="session.title">{{ session.title }}</span><span aria-hidden="true">·</span><span class="number">{{ clock(duration) }}</span><span class="studio-segment-count number">{{ simultaneous ? (segments.length ? '已保存至 ' + clock(latestEnd) : '边听边译') : '已完成 ' + segments.length + ' 段' }}</span></div>
+        <span class="pill number">{{ clock(duration) }}</span>
+        <span class="studio-segment-count type-meta">{{ simultaneous ? (segments.length ? '已保存至 ' + clock(latestEnd) : '边听边译') : '已完成 ' + segments.length + ' 段' }}</span>
       </div>
       <button v-if="!simultaneous && phase !== 'completed' && segments.length" type="button" class="btn" aria-label="结束练习并进入复盘" title="结束练习并进入复盘" :disabled="locked || importing" @click="finish"><Flag :size="15" />结束练习并进入复盘</button>
     </header>
@@ -763,51 +775,8 @@ onBeforeUnmount(() => {
     <RuntimeErrorNotice v-if="error || importError" :message="error || importError" class="mb-4" />
     <RuntimeErrorNotice :message="waveError" only-ffmpeg class="mb-4" />
     <div class="studio-console" :data-state="phase">
-        <section class="min-w-0 overflow-hidden" aria-label="原声和波形">
-          <div class="console-toolbar">
-            <div class="flex items-center gap-2.5"><AudioLines :size="18" class="accent" /><h2 class="type-section">原声时间轴</h2></div>
-            <label v-if="simultaneous" class="muted flex items-center gap-2">
-              <Volume2 :size="16" aria-hidden="true" />原文音量
-              <input v-model.number="volume" class="w-28" type="range" min="0" max="1" step="0.01" aria-label="原文音量" :aria-valuetext="Math.round(volume * 100) + '%'">
-            </label>
-            <div v-else class="flex flex-wrap items-center gap-2">
-              <div class="mode-switch" aria-label="分段模式">
-                <button v-for="item in (['blind', 'preset'] as const)" :key="item" type="button" class="mode-btn" :aria-pressed="mode === item" :disabled="!editable || cueSaving || cueAnalysisActive || waveLoading" @click="mode = item; cueTool = false">{{ item === 'blind' ? '实时盲听' : '预设打点' }}</button>
-              </div>
-              <label class="flex items-center gap-2"><span class="sr-only">播放倍速</span><select v-model.number="speed" class="field number w-[84px] px-2 py-1.5 pr-1" aria-label="播放倍速" :disabled="locked"><option v-for="rate in [0.75, 1, 1.25, 1.5]" :key="rate" :value="rate">{{ rate.toFixed(2) }}×</option></select></label>
-            </div>
-          </div>
-          <div class="waveform-layout" :class="session.mediaType === 'video' ? 'lg:grid-cols-[minmax(180px,1fr)_minmax(0,2fr)]' : ''">
-            <video v-if="session.mediaType === 'video'" ref="player" class="source-video" aria-label="原文视频" playsinline preload="metadata" @loadedmetadata="metadata" @timeupdate="updateTime" @waiting="interrupted" @pause="interrupted" @ended="endOfSource" @error="mediaError"></video>
-            <audio v-else ref="player" preload="metadata" @loadedmetadata="metadata" @timeupdate="updateTime" @waiting="interrupted" @pause="interrupted" @ended="endOfSource" @error="mediaError"></audio>
-            <div class="min-w-0">
-              <div class="waveform-canvas" :class="cueTool ? 'cursor-crosshair' : ''" aria-label="原声波形" :aria-disabled="!canSeek">
-                <div ref="waveform" class="waveform min-h-[140px]"></div>
-                <p v-if="compatible || waveLoading || cueAnalysisLoading || waveError" class="waveform-notice" :title="waveError" role="status">
-                  <LoaderCircle v-if="compatible || waveLoading || cueAnalysisLoading" :size="14" class="animate-spin" />{{ compatible ? '正在转换为可播放格式…' : waveLoading ? '正在生成波形…' : cueAnalysisLoading ? '正在分析静音并生成打点…' : '波形不可用，仍可使用进度条' }}
-                </p>
-              </div>
-              <input type="range" class="source-range" aria-label="原声进度" :min="simultaneous ? 0 : latestEnd" :max="duration" :value="position" :disabled="!canSeek || latestEnd >= duration" @pointerdown="scrubbing = true" @pointerup="finishSeek" @pointercancel="finishSeek" @input="seek(Number(($event.target as HTMLInputElement).value))" @change="finishSeek" @blur="finishSeek">
-              <div class="timeline-labels"><span class="number">{{ clock(position, true) }}</span><span v-if="nextCue !== undefined" class="number hidden sm:inline">下一打点 {{ clock(nextCue, true) }}</span><span class="number">{{ clock(duration, true) }}</span></div>
-            </div>
-          </div>
-          <div v-if="!simultaneous && mode === 'preset'" class="cue-tools">
-            <button type="button" class="btn" :class="cueTool ? 'cue-tool-active' : ''" :title="cueTool ? '结束波形打点' : '启用波形打点'" :aria-pressed="cueTool" :disabled="!canEditCue" @click="cueTool = !cueTool"><Flag :size="14" />{{ cueTool ? '结束打点' : '在波形上打点' }}</button>
-            <button type="button" class="btn-ghost" :disabled="!canEditCue || position <= latestEnd || position >= duration" @click="addCue(position)">在当前位置打点</button>
-            <button type="button" class="btn-ghost" aria-label="自动打点" title="检测超过 2.5 秒的空白停顿并自动打点" :disabled="!canEditCue" @click="requestAutoMark"><LoaderCircle v-if="cueAnalysisActive" :size="14" class="animate-spin" aria-hidden="true" /><AudioLines v-else :size="14" aria-hidden="true" />{{ cueAnalysisActive ? '分析中...' : '自动打点' }}</button>
-            <button type="button" class="btn-ghost" aria-label="清空所有预设打点" title="清空所有预设打点" :disabled="!canEditCue || (cues.length === 0 && !cueAnalysisActive)" @click="saveCues([])"><Trash2 :size="14" />清空全部打点</button>
-            <div v-for="(ms, index) in cues" :key="ms" class="cue-chip" :data-upcoming="ms > latestEnd">
-              <button type="button" class="number" :disabled="!editable || ms <= latestEnd" :aria-label="`定位打点 ${index + 1}`" :title="`定位打点 ${index + 1}`" @click="seek(ms)">{{ index + 1 }} · {{ clock(ms, true) }}</button>
-              <button type="button" class="cue-remove" :aria-label="`删除打点 ${index + 1}`" :title="`删除打点 ${index + 1}`" :disabled="!canEditCue || ms <= latestEnd" @click="saveCues(cues.filter(point => point !== ms))"><X :size="12" /></button>
-            </div>
-            <p v-if="!cues.length && !cueAnalysisActive" class="quiet w-full type-caption">尚无打点；可手动添加，或按需运行自动打点。</p>
-            <p v-if="cueTool" class="quiet w-full type-caption">点击波形添加，拖动虚线调整位置。</p>
-            <p v-if="cueMessage" class="cue-toast w-full type-caption" role="status" aria-live="polite">{{ cueMessage }}</p>
-          </div>
-        </section>
-
         <section class="console-control" aria-label="练习控制">
-          <p class="console-eyebrow number">{{ simultaneous ? '同声传译' : '本轮 · ' + String(segments.length + 1).padStart(2, '0') }}</p>
+          <div class="transport-copy min-w-0">
           <div class="console-status" aria-live="polite">
             <span v-if="phase === 'recording' || live" class="status-dot recording-dot" aria-hidden="true"></span>
             <span v-else-if="phase === 'playing'" class="status-dot playing-dot" aria-hidden="true"></span>
@@ -823,6 +792,7 @@ onBeforeUnmount(() => {
           <p v-else-if="recovering && phase === 'unsaved'" class="muted type-caption">发现上次中断的录音，可恢复已保存的 {{ clock(savedMs, true) }}。</p>
           <p v-else class="muted type-caption">{{ status.detail }}</p>
 
+          </div>
           <div v-if="simultaneous" class="console-actions">
             <button v-if="phase === 'ready' || phase === 'paused'" type="button" class="btn-primary min-h-11" :disabled="!editable"
               aria-keyshortcuts="Space" @click="play">
@@ -831,43 +801,91 @@ onBeforeUnmount(() => {
             <button v-if="phase === 'interpreting'" type="button" class="btn min-h-11" aria-keyshortcuts="Space" @click="stopSimultaneous(false)">
               <Pause :size="16" aria-hidden="true" />暂停同传<kbd class="key" aria-hidden="true">Space</kbd>
             </button>
-            <button v-if="live || (phase === 'paused' && segments.length)" type="button" class="btn min-h-11 recording-action"
+            <button v-if="live || (phase === 'paused' && segments.length)" type="button" class="btn-primary min-h-11"
               aria-keyshortcuts="Enter" :disabled="importing" @click="live ? stopSimultaneous(true) : finish()">
               <Square :size="15" aria-hidden="true" />结束并复盘<kbd class="key" aria-hidden="true">Enter</kbd>
             </button>
             <template v-if="phase === 'unsaved'">
               <button type="button" class="btn-primary" @click="retrySimultaneous"><RotateCcw :size="15" />重试保存</button>
-              <button type="button" class="btn-danger" @click="discardRecording">放弃未保存的录音</button>
+              <button type="button" class="btn-danger" @click="askConfirmation('discard')">放弃未保存的录音</button>
             </template>
             <button v-if="phase === 'completed'" type="button" class="btn-primary" @click="emit('review')">进入同传复盘<ChevronRight :size="16" /></button>
           </div>
           <div v-else class="console-actions">
             <button v-if="phase === 'playing'" type="button" class="btn-primary min-h-11" aria-label="暂停并开始口译" aria-keyshortcuts="Space" title="暂停原文并开始口译录音（Space）" @click="manualCut"><Mic :size="17" />暂停并开始口译<kbd class="key ml-1">Space</kbd></button>
             <button v-if="phase === 'playing'" type="button" class="btn min-h-11" title="暂停原文播放" @click="pause"><Pause :size="16" />暂停播放</button>
-            <button v-if="phase === 'recording'" type="button" class="btn recording-action min-h-11" :aria-label="segmentEnd >= duration ? '保存录音并进入复盘' : '结束本段并播放下一段'" aria-keyshortcuts="Enter" :title="segmentEnd >= duration ? '保存录音并进入复盘（Enter）' : '结束本段录音并播放下一段（Enter）'" @click="saveRecording"><Square :size="15" />{{ segmentEnd >= duration ? '保存录音并进入复盘' : '结束本段并播放下一段' }}<kbd class="key ml-1">Enter</kbd></button>
+            <button v-if="phase === 'recording'" type="button" class="btn-primary min-h-11" :aria-label="segmentEnd >= duration ? '保存录音并进入复盘' : '结束本段并播放下一段'" aria-keyshortcuts="Enter" :title="segmentEnd >= duration ? '保存录音并进入复盘（Enter）' : '结束本段录音并播放下一段（Enter）'" @click="saveRecording"><Square :size="15" />{{ segmentEnd >= duration ? '保存录音并进入复盘' : '结束本段并播放下一段' }}<kbd class="key ml-1">Enter</kbd></button>
             <button v-if="phase === 'ready' || phase === 'paused'" type="button" class="btn-primary min-h-11" :title="phase === 'ready' ? '开始交传练习' : '继续播放原文'" :disabled="!editable || cueSaving" @click="play"><Play :size="17" />{{ phase === 'ready' ? '开始练习' : '继续播放' }}</button>
-            <template v-if="phase === 'unsaved'"><button type="button" class="btn-primary" @click="saveRecording"><RotateCcw :size="15" />{{ recovering ? '恢复录音' : '重试保存' }}</button><button type="button" class="btn-danger" @click="discardRecording">放弃本段</button></template>
+            <template v-if="phase === 'unsaved'"><button type="button" class="btn-primary" @click="saveRecording"><RotateCcw :size="15" />{{ recovering ? '恢复录音' : '重试保存' }}</button><button type="button" class="btn-danger" @click="askConfirmation('discard')">放弃本段</button></template>
             <button v-if="phase === 'completed'" type="button" class="btn-primary min-h-11" title="进入双轨复盘" @click="emit('review')">进入复盘<ChevronRight :size="16" /></button>
           </div>
 
+
+        </section>
+        <section class="timeline min-w-0" :class="{ 'has-cues': !simultaneous && mode === 'preset' && cues.length && expandedCues }" aria-label="原声和波形">
+          <div class="console-toolbar">
+            <div class="flex items-center gap-2.5"><AudioLines :size="18" class="accent" /><h2 class="type-section">原声时间轴</h2></div>
+            <label v-if="simultaneous" class="muted flex items-center gap-2">
+              <Volume2 :size="16" aria-hidden="true" />原文音量
+              <input v-model.number="volume" class="w-28" type="range" min="0" max="1" step="0.01" aria-label="原文音量" :aria-valuetext="Math.round(volume * 100) + '%'">
+            </label>
+            <div v-else class="flex flex-wrap items-center gap-2">
+              <div class="mode-switch" aria-label="分段模式">
+                <button v-for="item in (['blind', 'preset'] as const)" :key="item" type="button" class="mode-btn" :aria-pressed="mode === item" :disabled="!editable || cueSaving || cueAnalysisActive || waveLoading" @click="mode = item; cueTool = false">{{ item === 'blind' ? '实时盲听' : '预设打点' }}</button>
+              </div>
+              <label class="flex items-center gap-2"><span class="sr-only">播放倍速</span><select v-model.number="speed" class="field number min-w-[5.5rem] px-2 py-1.5 pr-1" aria-label="播放倍速" :disabled="locked"><option v-for="rate in [0.75, 1, 1.25, 1.5]" :key="rate" :value="rate">{{ rate.toFixed(2) }}×</option></select></label>
+            </div>
+          </div>
+          <div class="waveform-layout">
+            <video v-if="session.mediaType === 'video'" ref="player" class="source-video" aria-label="原文视频" playsinline preload="metadata" @loadedmetadata="metadata" @timeupdate="updateTime" @waiting="interrupted" @pause="interrupted" @ended="endOfSource" @error="mediaError"></video>
+            <audio v-else ref="player" preload="metadata" @loadedmetadata="metadata" @timeupdate="updateTime" @waiting="interrupted" @pause="interrupted" @ended="endOfSource" @error="mediaError"></audio>
+            <div class="min-w-0">
+              <div class="waveform-canvas" :class="cueTool ? 'cursor-crosshair' : ''" aria-label="原声波形" :aria-disabled="!canSeek">
+                <div ref="waveform" class="waveform min-h-[120px]"></div>
+                <p v-if="compatible || waveLoading || cueAnalysisLoading || waveError" class="waveform-notice" :title="waveError" role="status">
+                  <LoaderCircle v-if="compatible || waveLoading || cueAnalysisLoading" :size="14" class="animate-spin" />{{ compatible ? '正在转换为可播放格式…' : waveLoading ? '正在生成波形…' : cueAnalysisLoading ? '正在分析静音并生成打点…' : '波形不可用，仍可使用进度条' }}
+                </p>
+              </div>
+              <input type="range" class="source-range" aria-label="原声进度" :aria-valuetext="clock(position, true)" :min="simultaneous ? 0 : latestEnd" :max="duration" :value="position" :disabled="!canSeek || latestEnd >= duration" @pointerdown="scrubbing = true" @pointerup="finishSeek" @pointercancel="finishSeek" @input="seek(Number(($event.target as HTMLInputElement).value))" @change="finishSeek" @blur="finishSeek">
+              <div class="timeline-labels"><span class="number">{{ clock(position, true) }}</span><span v-if="nextCue !== undefined" class="number hidden sm:inline">下一打点 {{ clock(nextCue, true) }}</span><span class="number">{{ clock(duration, true) }}</span></div>
+            </div>
+          </div>
+          <div v-if="!simultaneous && mode === 'preset'" class="cue-tools">
+            <button type="button" class="btn" :class="cueTool ? 'cue-tool-active' : ''" :title="cueTool ? '结束波形打点' : '启用波形打点'" :aria-pressed="cueTool" :disabled="!canEditCue" @click="cueTool = !cueTool"><Flag :size="14" />{{ cueTool ? '结束打点' : '在波形上打点' }}</button>
+            <button type="button" class="btn-ghost" :disabled="!canEditCue || position <= latestEnd || position >= duration" @click="addCue(position)">在当前位置打点</button>
+            <button type="button" class="btn-ghost" aria-label="自动打点" title="检测超过 2.5 秒的空白停顿并自动打点" :disabled="!canEditCue" @click="requestAutoMark"><LoaderCircle v-if="cueAnalysisActive" :size="14" class="animate-spin" aria-hidden="true" /><AudioLines v-else :size="14" aria-hidden="true" />{{ cueAnalysisActive ? '分析中...' : '自动打点' }}</button>
+            <button type="button" class="btn-ghost" aria-label="清空所有预设打点" title="清空所有预设打点" :disabled="!canEditCue || (cues.length === 0 && !cueAnalysisActive)" @click="askConfirmation('clear')"><Trash2 :size="14" />清空全部打点</button>
+            <button v-if="cues.length" type="button" class="btn-ghost cue-switch" :aria-expanded="expandedCues" aria-controls="cue-list" @click="expandedCues = !expandedCues">打点列表 · {{ cues.length }}<ChevronRight :class="{ 'rotate-90': expandedCues }" :size="15"/></button>
+            <p v-if="!cues.length && !cueAnalysisActive" class="quiet w-full type-caption">尚无打点；可手动添加，或按需运行自动打点。</p>
+            <p v-if="cueTool" class="quiet w-full type-caption">点击波形添加，拖动虚线调整位置。</p>
+            <p v-if="cueMessage" class="cue-toast w-full type-caption" role="status" aria-live="polite">{{ cueMessage }}</p>
+          </div>
+          <aside v-if="!simultaneous && mode === 'preset' && cues.length" v-show="expandedCues" id="cue-list" aria-label="预设打点列表">
+            <div v-for="(ms, index) in cues" :key="ms" class="cue-chip" :data-upcoming="ms === nextCue">
+              <button type="button" class="number flex-1 px-1 py-1 text-left" :disabled="!editable || ms <= latestEnd" :aria-label="`定位打点 ${index + 1}`" :title="`定位打点 ${index + 1}`" @click="seek(ms)">{{ index + 1 }} · {{ clock(ms, true) }}</button>
+              <button type="button" class="cue-remove" :aria-label="`删除打点 ${index + 1}`" :title="`删除打点 ${index + 1}`" :disabled="!canEditCue || ms <= latestEnd" @click="saveCues(cues.filter(point => point !== ms))"><X :size="12" /></button>
+            </div>
+          </aside>
+        </section>
           <div v-if="phase !== 'completed'" class="console-options">
             <label v-if="!simultaneous" class="flex cursor-pointer items-center gap-1.5"><input v-model="beep" type="checkbox" :disabled="locked"><Volume2 :size="14" />提示音</label>
             <label class="flex cursor-pointer items-center gap-1.5"><input v-model="denoise" type="checkbox" :disabled="!editable">麦克风降噪</label>
           </div>
-        </section>
     </div>
         <div v-if="!locked && phase !== 'playing'" class="studio-import dropzone">
           <p class="quiet type-caption">也可以拖入新的音视频素材，开启另一场练习。</p>
           <button class="btn-ghost" type="button" title="选择新素材并开始另一场练习" :disabled="importing" @click="emit('browse')"><FolderOpen :size="15" />{{ importing ? '导入中…' : '选择新素材' }}</button>
         </div>
-    <dialog ref="replaceCueDialog" class="cue-dialog" aria-labelledby="replace-cues-title" aria-describedby="replace-cues-note" @close="restoreCueFocus">
-      <div class="cue-dialog-content">
-        <h2 id="replace-cues-title" class="type-section">替换预设打点？</h2>
-        <p id="replace-cues-note" class="muted mt-2 type-body">当前已有 {{ cues.length }} 个打点，重新自动打点将替换现有打点。</p>
-        <div class="cue-dialog-actions">
-          <button type="button" class="btn" @click="replaceCueDialog?.close('cancel')">取消</button>
-          <button type="button" class="btn-primary" @click="confirmReplaceCues">替换打点</button>
-        </div>
+    <dialog ref="replaceCueDialog" class="dialog-panel w-[min(440px,calc(100vw-32px))] p-6" aria-labelledby="replace-cues-title" aria-describedby="replace-cues-note" @close="restoreCueFocus">
+      <h2 id="replace-cues-title" class="type-section">{{ confirmation === 'replace' ? '替换预设打点？' : confirmation === 'clear' ? '清空预设打点？' : '放弃本段录音？' }}</h2>
+      <p id="replace-cues-note" class="muted mt-2 type-body">
+        <template v-if="confirmation === 'replace'">当前已有 {{ cues.length }} 个打点，重新自动打点将替换现有打点。</template>
+        <template v-else-if="confirmation === 'clear'">将清空本次练习{{ session.materialId ? '和这份素材' : '' }}的 {{ cues.length }} 个预设打点。已录制的片段会保留。</template>
+        <template v-else>将永久丢弃{{ recovering ? '上次中断的' : '尚未提交的' }}录音（约 {{ clock(recovering ? savedMs : simultaneous ? Math.max(0, position - Math.max(latestEnd, segmentStart)) : elapsed, true) }}）。已完成的片段会保留。</template>
+      </p>
+      <div class="mt-6 flex flex-wrap justify-end gap-2">
+        <button type="button" class="btn" autofocus @click="replaceCueDialog?.close('cancel')">取消</button>
+        <button type="button" :class="confirmation === 'replace' ? 'btn-primary' : 'btn-destructive'" @click="confirmAction">{{ confirmation === 'replace' ? '替换打点' : confirmation === 'clear' ? '清空 ' + cues.length + ' 个打点' : '放弃录音' }}</button>
       </div>
     </dialog>
   </div>
@@ -876,16 +894,16 @@ onBeforeUnmount(() => {
 <style scoped>
 .studio-page { max-width: 1160px; }
 .studio-segment-count { color: rgb(var(--text-tertiary)); }
-.studio-console { min-width: 0; overflow: hidden; border: 1px solid rgb(var(--separator)); border-radius: 24px; background: rgb(var(--bg-surface)); box-shadow: 0 12px 40px rgb(var(--text-primary) / .035); }
+.studio-console { min-width: 0; border: 1px solid rgb(var(--separator)); border-radius: 18px; background: rgb(var(--bg-surface)); box-shadow: 0 12px 40px rgb(var(--text-primary) / .035); }
 .studio-console[data-state='playing'] { border-color: rgb(var(--accent) / .38); }
-.studio-console:is([data-state='recording'], [data-state='interpreting'], [data-state='tail']) { border-color: rgb(var(--danger) / .38); }
-.console-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 18px 24px; border-bottom: 1px solid rgb(var(--separator)); }
+.studio-console:is([data-state='recording'], [data-state='interpreting'], [data-state='tail']) { border-color: rgb(var(--recording) / .38); }
+.console-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 20px; border-bottom: 1px solid rgb(var(--separator)); }
 .mode-switch { display: flex; gap: 2px; padding: 3px; border-radius: 10px; background: rgb(var(--bg-window)); border: 1px solid rgb(var(--separator) / .7); }
 .mode-btn { min-height: 32px; border: 1px solid transparent; border-radius: 7px; color: rgb(var(--text-secondary)); padding: 5px 10px; font-size: var(--type-meta); font-weight: 500; transition: background-color .15s, color .15s; }
 .mode-btn:not(:disabled):hover { color: rgb(var(--text-primary)); background: rgb(var(--bg-elevated) / .7); }
 .mode-btn[aria-pressed='true'] { color: rgb(var(--text-primary)); background: rgb(var(--bg-elevated)); border-color: rgb(var(--separator)); box-shadow: 0 1px 3px rgb(var(--text-primary) / .05); }
 .mode-btn:disabled { opacity: .55; }
-.waveform-layout { display: grid; min-width: 0; align-items: center; gap: 24px; padding: 28px 24px 20px; }
+.waveform-layout { display: grid; min-width: 0; align-items: center; gap: 16px; padding: 20px; }
 .source-video { aspect-ratio: 16 / 9; max-height: 240px; width: 100%; align-self: center; object-fit: contain; border-radius: 12px; background: rgb(var(--bg-window)); }
 .waveform-canvas { position: relative; overflow: hidden; padding: 8px 8px 2px; border-radius: 14px; background: rgb(var(--bg-window)); }
 .waveform-canvas[aria-disabled='true'] { cursor: not-allowed; }
@@ -895,53 +913,61 @@ onBeforeUnmount(() => {
 .source-range:focus-visible { outline-offset: 5px; }
 .source-range:disabled { cursor: not-allowed; opacity: .45; }
 .timeline-labels { display: flex; justify-content: space-between; gap: 12px; margin-top: 4px; color: rgb(var(--text-secondary)); font-size: var(--type-meta); }
-.cue-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px 24px 16px; }
+.cue-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 0 16px 16px; }
 .cue-tool-active { color: rgb(var(--accent-text)); background: rgb(var(--accent) / .08); border-color: rgb(var(--accent) / .3); }
 .cue-chip { display: inline-flex; align-items: center; gap: 6px; padding: 4px 5px 4px 10px; border-radius: 8px; background: rgb(var(--bg-window)); color: rgb(var(--text-secondary)); font-size: var(--type-meta); }
 .cue-chip[data-upcoming='true'] { color: rgb(var(--accent-text)); background: rgb(var(--accent) / .075); }
 .cue-toast { margin: 0; color: rgb(var(--positive)); }
-.cue-dialog { width: min(440px, calc(100vw - 32px)); padding: 0; border: 1px solid rgb(var(--separator)); border-radius: 18px; color: rgb(var(--text-primary)); background: rgb(var(--bg-elevated)); box-shadow: 0 20px 70px rgb(var(--shadow) / .2); }
-.cue-dialog::backdrop { background: rgb(0 0 0 / .38); backdrop-filter: blur(3px); }
-.cue-dialog-content { padding: 24px; }
-.cue-dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 24px; }
 .cue-remove { display: grid; place-items: center; width: 26px; height: 26px; border-radius: 6px; }
 .cue-remove:not(:disabled):hover { background: rgb(var(--accent) / .1); }
-.console-control { display: flex; min-height: 290px; flex-direction: column; align-items: center; justify-content: center; gap: 16px; padding: 28px 24px 32px; border-top: 1px solid rgb(var(--separator)); background: rgb(var(--bg-window) / .54); text-align: center; transition: background-color .3s; }
-.studio-console[data-state='playing'] .console-control { background: rgb(var(--accent) / .045); }
-.studio-console:is([data-state='recording'], [data-state='interpreting'], [data-state='tail']) .console-control { background: rgb(var(--danger) / .045); }
-.console-eyebrow { color: rgb(var(--text-tertiary)); font-size: var(--type-meta); font-weight: 500; letter-spacing: .08em; }
+.console-control { position:sticky; top:0; z-index:4; display:flex; flex-wrap:wrap; align-items:center; gap:12px; justify-content:space-between; min-height:124px; padding:14px 20px; background:rgb(var(--bg-surface)); border-radius:18px 18px 0 0; border-bottom:1px solid rgb(var(--separator)); transition:box-shadow .16s; }
+.transport-copy { flex:1 1 220px; display:grid; gap:5px; }
+.console-control .type-caption { max-width:46ch; }
+.studio-console[data-state='playing'] .console-control { box-shadow:inset 0 3px rgb(var(--accent)); }
+.studio-console:is([data-state='recording'], [data-state='interpreting'], [data-state='tail']) .console-control { box-shadow:inset 0 3px rgb(var(--recording)); }
 .console-status { display: flex; align-items: center; gap: 12px; min-height: 32px; }
 .console-status-title { color: rgb(var(--text-primary)); font-size: var(--type-title); font-weight: 600; letter-spacing: -.025em; }
 .status-dot { flex-shrink: 0; width: 9px; height: 9px; border-radius: 50%; }
 .playing-dot { background: rgb(var(--accent)); box-shadow: 0 0 0 6px rgb(var(--accent) / .09); }
-.recording-dot { background: rgb(var(--danger)); animation: recording-pulse 1.8s ease-out infinite; }
+.recording-dot { background: rgb(var(--recording)); animation: recording-pulse 1.8s ease-out infinite; }
 .completed-icon { color: rgb(var(--positive)); }
 .recording-meter { display: flex; align-items: center; gap: 20px; height: 36px; }
 .meter-bars { display: flex; height: 36px; align-items: center; gap: 3px; }
-.meter-bars span { width: 3px; border-radius: 2px; background: rgb(var(--danger)); transition: height .08s linear; }
-.recording-time { min-width: 128px; color: rgb(var(--danger)); font-size: var(--type-title); font-variant-numeric: tabular-nums; letter-spacing: -.02em; }
+.meter-bars span { width: 3px; border-radius: 2px; background: rgb(var(--recording)); transition: height .08s linear; }
+.recording-time { color:rgb(var(--recording)); font-size:1.125rem; font-weight:600; }
+.meter-bars { max-width:42%; overflow:hidden; }
 .console-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 10px; margin-top: 4px; }
-.recording-action { color: rgb(var(--danger)); border-color: rgb(var(--danger) / .3); background: rgb(var(--bg-surface)); }
-.recording-action:not(:disabled):hover { background: rgb(var(--danger) / .07); }
-.console-options { display: flex; flex-wrap: wrap; justify-content: center; gap: 20px; margin-top: 4px; color: rgb(var(--text-secondary)); font-size: var(--type-meta); }
+.console-options { display:flex; flex-wrap:wrap; gap:16px; border-top:1px solid rgb(var(--separator)); padding:12px 20px; color:rgb(var(--text-secondary)); font-size:var(--type-meta); }
 .console-actions .key { min-width: 36px; margin-left: 6px; font-size: var(--type-meta); line-height: 1.25; }
 .console-actions .btn-primary .key { background: rgb(255 255 255 / .14); border-color: rgb(255 255 255 / .32); color: inherit; box-shadow: none; }
 .studio-import { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-top: 20px; padding: 12px 2px; }
-@media (min-width: 800px) {
-  .sim-studio .waveform-layout:has(video) { grid-template-columns: minmax(190px, 1fr) minmax(0, 2fr); }
+.console-actions { margin-top:0; justify-content:flex-start; }
+.console-actions .btn-primary { border-radius:12px; }
+.timeline { container-type:inline-size; }
+#cue-list { display:flex; flex-wrap:wrap; align-content:start; gap:6px; max-height:9rem; padding:6px 16px 14px; overflow:auto; }
+.cue-chip { flex:0 0 auto; }
+.cue-switch[aria-expanded="true"] { color:rgb(var(--accent-text)); }
+@media (min-width: 1100px) {
+  .timeline.has-cues { display:grid; grid-template-columns:minmax(0,1fr) 176px; }
+  .has-cues #cue-list { grid-column:2; grid-row:1/4; max-height:340px; gap:4px; border-left:1px solid rgb(var(--separator)); padding:12px; }
+  .has-cues .cue-chip { width:100%; }
 }
-@media (max-height: 820px) {
-  .sim-studio { padding-top: 14px; }
-  .sim-studio .page-toolbar { margin-bottom: 12px; }
-  .sim-studio .console-toolbar { padding-block: 10px; }
-  .sim-studio .waveform-layout { padding-block: 12px; }
-  .sim-studio .source-video { max-height: 180px; }
-  .sim-studio .source-range { margin-top: 6px; }
-  .sim-studio .console-control { min-height: 190px; padding-block: 14px; gap: 8px; }
-  .sim-studio .console-eyebrow { display: none; }
-  .sim-studio .console-options { margin-top: 0; }
+@container (min-width: 610px) {
+  .waveform-layout:has(video) { grid-template-columns:minmax(180px, 1fr) minmax(0, 1.7fr); }
 }
-@keyframes recording-pulse { 0% { box-shadow: 0 0 0 1px rgb(var(--danger) / .2); } 80%, 100% { box-shadow: 0 0 0 9px rgb(var(--danger) / 0); } }
-@media (max-width: 640px) { .studio-console { border-radius: 18px; } .console-toolbar { padding: 16px; } .waveform-layout { padding: 20px 16px 16px; } .cue-tools { padding-inline: 16px; } .console-control { min-height: 280px; padding: 24px 16px; } .recording-meter { gap: 12px; } }
-@media (prefers-reduced-motion: reduce) { .recording-dot { animation: none; box-shadow: 0 0 0 5px rgb(var(--danger) / .08); } .meter-bars span, .console-control, .mode-btn { transition: none; } }
+@media (max-height: 760px) {
+  .studio-page { padding-top:12px; }
+  .studio-page .page-toolbar { margin-bottom:10px; }
+  .console-toolbar { padding-block:7px; }
+  .waveform-layout { padding-block:10px; }
+  .source-range { margin-top:6px; }
+  .console-control { min-height:110px; padding-block:10px; }
+  .source-video { max-height:166px; }
+}
+@media (max-height:520px), (max-width:740px) {
+  .console-control { position:static; }
+}
+@keyframes recording-pulse { 0% { box-shadow: 0 0 0 1px rgb(var(--recording) / .2); } 80%, 100% { box-shadow: 0 0 0 9px rgb(var(--recording) / 0); } }
+@media (max-width: 640px) { .studio-console { border-radius: 18px; } .console-toolbar { padding: 16px; } .waveform-layout { padding: 20px 16px 16px; } .cue-tools { padding-inline: 16px; } .console-control { padding: 16px; } .recording-meter { gap: 12px; } }
+@media (prefers-reduced-motion: reduce) { .recording-dot { animation: none; box-shadow: 0 0 0 5px rgb(var(--recording) / .08); } .meter-bars span, .console-control, .mode-btn { transition: none; } }
 </style>

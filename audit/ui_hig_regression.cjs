@@ -10,7 +10,7 @@ async (page) => {
   }
   const folder = { id: 'folder-a', name: 'CATTI 二口真题', parentId: '', isDeleted: false, deletedAt: null, createdAt, materialCount: 1, sizeBytes: 4096 }
   const material = { id: 'hig-audio', name: '年度经济论坛.mp3', mediaPath: 'synthetic.wav', mediaType: 'audio', durationMs: 12000, sizeBytes: 2048, folderId: '', isDeleted: false, deletedAt: null, createdAt }
-  const trashMaterial = { ...material, id: 'trash-audio', name: '已删除演讲.mp3', isDeleted: true, deletedAt: '2026-12-06T08:00:00Z' }
+  const trashMaterial = { ...material, id: 'trash-audio', name: '已删除演讲.mp3', isDeleted: true, deletedAt: new Date(Date.now() - 2 * 86400000).toISOString() }
   const sourceText = '各位来宾，今天我们将讨论如何在快速变化的国际环境中加强合作。'
   const segment = (id, seqIndex, start, end) => ({
     id, sessionId: session.id, seqIndex, sourceStartMs: start, sourceEndMs: end, sourceText,
@@ -160,6 +160,33 @@ async (page) => {
     return { focusInDialog, focusReturned, moveCanBeCancelled: true }
   })
 
+  await check('Library filtering, view preference, context menu and clear confirmation', async () => {
+    await page.setViewportSize({ width: 860, height: 660 })
+    await gotoApp()
+    await button('素材库').click()
+    await button('列表视图').click()
+    await page.reload()
+    await button('素材库').click()
+    assert(await button('列表视图').getAttribute('aria-pressed') === 'true', 'List preference lost')
+    await page.keyboard.press('Control+f')
+    const search = page.getByRole('searchbox', { name: '搜索当前目录' })
+    assert(await search.evaluate(el => el === document.activeElement), 'Find did not focus library search')
+    await search.fill('无匹配项')
+    await button('清除搜索').waitFor()
+    await search.fill('经济')
+    const file = page.getByRole('heading', { name: material.name })
+    await file.click({ button: 'right' })
+    await button('练习记录与对比').waitFor()
+    await page.keyboard.press('Escape')
+    await button('网格视图').click()
+    await button('素材库更多操作').click()
+    await button('清空素材库').click()
+    await page.getByRole('dialog', { name: '将素材库内容移入回收站？' }).waitFor()
+    await page.keyboard.press('Escape')
+    assert(await file.isVisible(), 'Esc did not preserve the filtered file')
+    return noOverflow('Library at 860px')
+  })
+
   await check('Material multi-select floating controls and destructive confirmation', async () => {
     await gotoApp()
     await button('素材库').click()
@@ -195,7 +222,7 @@ async (page) => {
     await button('素材库').click()
     await page.getByRole('button', { name: '打开回收站，1 项' }).click()
     assert(await page.getByText('回收站中的文件最多保留', { exact: false }).isVisible(), 'Retention policy is missing')
-    assert(await page.getByText(/天后清除/).isVisible(), 'Trash row does not show days remaining')
+    assert(await page.getByText(/5 天后清除/).isVisible(), 'Trash row does not show the correct days remaining')
     await button('彻底删除 已删除演讲.mp3').click()
     const dialog = page.getByRole('dialog')
     await dialog.waitFor({ state: 'visible' })
@@ -215,6 +242,20 @@ async (page) => {
     await button('工作台').click()
     await button('进入复盘').click()
     await page.getByRole('heading', { name: '双轨复盘' }).waitFor()
+    await button('识别详情').waitFor()
+    assert(!await button('重新识别全部片段').isVisible(), 'Completed pipeline did not collapse')
+    await button('识别详情').click()
+    await button('重新识别全部片段').waitFor()
+    await button('收起详情').click()
+    await button('AI 诊断').click()
+    await button('配置诊断模型').waitFor()
+    await page.waitForFunction(() => document.activeElement?.textContent.includes('配置诊断模型'))
+    await button('AI 诊断').click()
+    const formats = page.getByLabel('选择音频导出格式')
+    await formats.click()
+    for (const name of ['原译融合 MP3', '导出 MP3', '复盘文档 Markdown']) await button(name).waitFor()
+    await page.keyboard.press('Escape')
+    assert(await formats.evaluate(el => document.activeElement === el && !el.parentElement.open), 'Export escape lost focus')
     await page.setViewportSize({ width: 420, height: 820 })
     const review = await noOverflow('Review at 420px')
     const unnamed = await page.locator('button').evaluateAll(items => items.filter(el => el.getClientRects().length && !(el.getAttribute('aria-label') || el.textContent.trim() || el.title)).map(el => el.outerHTML.slice(0, 160)))

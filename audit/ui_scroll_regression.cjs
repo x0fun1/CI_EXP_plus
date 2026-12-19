@@ -7,6 +7,7 @@ async (page) => {
   page.setDefaultTimeout(8000)
   await page.context().addInitScript(origin => {
     if (location.href !== `${origin}/?scroll-audit`) return
+    localStorage.setItem('practice-mode', 'consecutive')
     const createdAt = '2026-01-01T00:00:00Z'
     const size = n => Array.from({ length: n }, (_, i) => i + 1)
     const item = (id, name, folderId = '') => ({ id, name, folderId, mediaType: 'audio', durationMs: 12000, sizeBytes: 256,

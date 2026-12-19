@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
+import { computed, watch, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
 import { AudioLines, Columns2, ChevronDown, ChevronRight, Download, FileText, LoaderCircle, Mic, Pause, Play, RotateCcw, Settings2, Sparkles, TriangleAlert } from 'lucide-vue-next'
 import { clock, errorText, mergeSegment, practiceLabel, services, startReviewProcessing, type ASRModelInfo, type LLMProfile, type PracticeMode, type PromptTemplate, type ReviewProgress, type Segment, type Session } from '../api'
 import RuntimeErrorNotice from '../components/RuntimeErrorNotice.vue'
@@ -22,6 +22,9 @@ const reviewList = ref<HTMLElement>()
 const exportMenu = ref<HTMLDetailsElement>()
 const profiles = ref<LLMProfile[]>([])
 const templates = ref<PromptTemplate[]>([])
+const showAI = ref(false)
+const showRecognition = ref(false)
+const selectedForAI = ref<Segment>()
 const profileID = ref('')
 const templateID = ref('')
 const loading = ref(true)
@@ -139,6 +142,17 @@ function upsert(segment: Segment) {
   segments.value = next
 }
 
+const awayFromPlayer = ref(false)
+watch(() => track.value?.id, (id, _, cleanup) => {
+  awayFromPlayer.value = false
+  if (!id) return
+  const player = reviewList.value?.querySelector('.review-player')
+  if (!player) return
+  const observer = new IntersectionObserver(([entry]) => { awayFromPlayer.value = !entry.isIntersecting })
+  observer.observe(player)
+  cleanup(() => observer.disconnect())
+}, { flush: 'post' })
+
 function togglePlayback() {
   if (!track.value) return
   const index = segmentIndex.get(track.value.id)
@@ -158,12 +172,26 @@ async function evaluate(segment: Segment, profile: string, template: string) {
   } finally { busy.value = '' }
 }
 
+function configureAnalysis(segment?: Segment) {
+  selectedForAI.value = segment
+  showAI.value = true
+  requestAnimationFrame(() => {
+    if (active && showAI.value) document.querySelector<HTMLElement>('#analysis :is(select, button.btn-primary):enabled')?.focus()
+  })
+}
+
 async function analyze(segment?: Segment) {
   if (!profileID.value || !templateID.value || busy.value || batch.value || processing.value || props.suspended) return
   const profile = profileID.value
   const template = templateID.value
+  localStorage.setItem('review-profile', profile)
+  localStorage.setItem('review-template', template)
   batchMessage.value = ''
-  if (segment) { await evaluate(segment, profile, template); return }
+  if (segment) {
+    const success = await evaluate(segment, profile, template)
+    batchMessage.value = success ? '已完成片段 ' + segment.seqIndex + ' 的诊断。' : analysisErrors.value[segment.id]
+    return
+  }
   const work = [...analyzable.value]
   const skipped = segments.value.length - work.length
   batch.value = { current: 0, total: work.length }
@@ -215,7 +243,7 @@ function toggleExportMenu(event: MouseEvent) {
   if (!segments.value.length || exporting.value) event.preventDefault()
 }
 
-function exportAudio(kind: 'mp3' | 'stereo' | 'split') {
+function exportAudio(kind: 'md' | 'merged' | 'mp3' | 'stereo' | 'split') {
   closeExportMenu(true)
   void exportReport(kind)
 }
@@ -255,8 +283,8 @@ onMounted(async () => {
     setSegments(segments.value.reduce(mergeSegment, data))
     profiles.value = configs
     templates.value = promptList
-    profileID.value = (configs.find(item => item.isDefault) ?? configs[0])?.id ?? ''
-    templateID.value = (promptList.find(item => item.isDefault) ?? promptList[0])?.id ?? ''
+    profileID.value = (configs.find(item => item.id === localStorage.getItem('review-profile')) ?? configs.find(item => item.isDefault) ?? configs[0])?.id ?? ''
+    templateID.value = (promptList.find(item => item.id === localStorage.getItem('review-template')) ?? promptList.find(item => item.isDefault) ?? promptList[0])?.id ?? ''
   } catch (cause) { error.value = errorText(cause) }
   finally { loading.value = false }
   await initialProgress
@@ -273,14 +301,17 @@ onBeforeUnmount(() => {
 <template>
   <div class="page-wrap review-page">
     <header class="page-toolbar">
-      <div class="min-w-0"><h1 class="type-title">{{ simultaneous ? '同传复盘' : '双轨复盘' }}</h1><p class="type-caption muted mt-2"><span class="max-w-[50vw] truncate align-bottom inline-block" :title="session.title">{{ session.title }}</span><span aria-hidden="true"> · </span>{{ segments.length }} 个片段</p></div>
+      <div class="flex items-center gap-3"><h1 class="type-title">{{ simultaneous ? '同传复盘' : '双轨复盘' }}</h1><span class="pill">{{ segments.length }} 个片段</span></div>
       <div class="review-actions">
         <button v-if="session.materialId" type="button" class="btn" :disabled="restarting || suspended || !!batch || !!busy" @click="emit('compare', session)"><Columns2 :size="16" />多次练习对比</button>
         <button v-if="session.status === 'completed'" type="button" class="btn" aria-label="重新练习当前素材" :title="`以${practiceLabel[practiceMode]}模式重新练习`" :disabled="restarting || suspended" :aria-busy="restarting" @click="restartPractice">
           <LoaderCircle v-if="restarting" :size="16" class="animate-spin" /><RotateCcw v-else :size="16" />重新练习{{ session.practiceMode && session.practiceMode !== practiceMode ? ' · ' + practiceLabel[practiceMode] : '' }}
         </button>
+        <button type="button" class="btn" aria-controls="analysis" :aria-expanded="showAI" @click="showAI ? showAI = false : configureAnalysis()">
+          <Sparkles :size="16"/> {{ batch ? '诊断中 ' + batch.current + '/' + batch.total : 'AI 诊断' }}
+        </button>
         <details ref="exportMenu" class="export-menu relative" @keydown.esc.prevent.stop="closeExportMenu(true)" @focusout="exportMenuFocusOut">
-          <summary class="btn list-none" aria-label="选择音频导出格式" title="选择音频导出格式" :aria-disabled="!segments.length || exporting" @click="toggleExportMenu"><Download :size="16" />导出音频<ChevronDown :size="14" /></summary>
+          <summary class="btn list-none" aria-label="选择音频导出格式" title="选择音频导出格式" :aria-disabled="!segments.length || exporting" @click="toggleExportMenu"><Download :size="16" />导出<ChevronDown :size="14" /></summary>
           <div class="export-options surface absolute right-0 top-[calc(100%+6px)] z-20 grid min-w-36 gap-1 p-1.5 shadow-lg">
             <template v-if="simultaneous">
               <button class="track-export btn-ghost" type="button" :disabled="!merged || exporting" @click="exportAudio('stereo')">
@@ -293,11 +324,11 @@ onBeforeUnmount(() => {
             </template>
             <template v-else>
               <button class="btn-ghost justify-start" type="button" :disabled="!segments.length || exporting" @click="exportAudio('mp3')">导出 MP3</button>
+              <button v-if="merged" type="button" class="btn-ghost justify-start" :disabled="exporting" @click="exportAudio('merged')">原译融合 MP3</button>
             </template>
+            <button type="button" class="btn-ghost justify-start" :disabled="!segments.length || exporting" @click="exportAudio('md')"><FileText :size="16" />复盘文档 Markdown</button>
           </div>
         </details>
-        <button v-if="merged && !simultaneous" type="button" class="btn" aria-label="导出原译融合音频" title="导出原译融合音频" :disabled="exporting" @click="exportReport('merged')"><Download :size="16" />导出原译融合音频</button>
-        <button type="button" class="btn" aria-label="导出 Markdown 复盘文档" title="导出 Markdown 复盘文档" :disabled="!segments.length || exporting" @click="exportReport('md')"><FileText :size="16" />导出 Markdown</button>
       </div>
     </header>
 
@@ -307,7 +338,12 @@ onBeforeUnmount(() => {
 
     <SimultaneousPlayer v-if="simultaneous && merged && reviewDuration" ref="syncPlayer" :session-id="session.id" :duration="reviewDuration" @play="playFullSession" />
 
-    <section v-if="session.status === 'completed' && segments.length" class="pipeline-card" aria-labelledby="review-asr-title">
+    <section v-if="session.status === 'completed' && segments.length" class="pipeline-card" aria-label="识别状态">
+      <div class="pipeline-heading">
+        <span role="status" class="muted type-caption">{{ stage === 'completed' ? '已识别 ' + segments.length + '/' + segments.length + ' 段 · ' + (reviewProgress?.modelName || '本地模型') : progressText }}</span>
+        <button v-if="processing || stage === 'completed'" type="button" class="btn-ghost" :aria-expanded="showRecognition" @click="showRecognition = !showRecognition">{{ showRecognition ? '收起详情' : '识别详情' }}<ChevronDown :size="14"/></button>
+      </div>
+      <div v-if="showRecognition || needsModel || (!processing && stage !== 'completed')" class="grid gap-3">
       <div class="pipeline-heading">
         <div><p class="type-meta">复盘准备</p><h2 id="review-asr-title" class="type-section mt-1">{{ simultaneous ? '原文与译文分轨识别' : '融合音频与统一识别' }}</h2></div>
         <button v-if="needsModel" type="button" class="btn-primary" :aria-label="hasInstalledModel ? '选择语音识别模型' : '前往下载语音识别模型'" :title="hasInstalledModel ? '选择语音识别模型' : '前往下载语音识别模型'" :disabled="suspended" @click="emit('asrSettings')"><Settings2 :size="16" />{{ hasInstalledModel ? '选择模型' : '前往一键下载' }}</button>
@@ -324,8 +360,9 @@ onBeforeUnmount(() => {
           <span class="pipeline-index number">02</span><span><strong>语音识别</strong><small>{{ reviewProgress?.modelName || activeModel?.name || '本地 ASR 模型' }}</small></span>
         </div>
       </div>
-      <div v-if="processing || stage === 'completed'" class="pipeline-status" role="status" aria-live="polite">
-        <div class="pipeline-status-copy"><span>{{ progressText }}</span><span class="pipeline-count number">{{ stage === 'merging_audio' ? `${percent}%` : `${reviewProgress?.completedSegments ?? 0}/${reviewProgress?.totalSegments ?? segments.length} 段` }}</span></div>
+      </div>
+      <div v-if="processing" class="pipeline-status" role="status" aria-live="polite">
+        <div class="pipeline-status-copy"><span class="pipeline-count number">{{ stage === 'merging_audio' ? `${percent}%` : `${reviewProgress?.completedSegments ?? 0}/${reviewProgress?.totalSegments ?? segments.length} 段` }}</span></div>
         <div class="progress-track" :class="{ 'progress-indeterminate': stage === 'merging_audio' && percent === 0 }" role="progressbar" aria-label="复盘识别进度" aria-valuemin="0" aria-valuemax="100" :aria-valuenow="stage === 'merging_audio' && percent === 0 ? undefined : percent" :aria-valuetext="stage === 'merging_audio' && percent === 0 ? '正在准备复盘音频' : `${percent}%`">
           <span class="progress-fill" :style="{ width: `${stage === 'merging_audio' && percent === 0 ? 30 : percent}%` }"></span>
         </div>
@@ -334,15 +371,15 @@ onBeforeUnmount(() => {
     </section>
     <p v-else-if="segments.length" class="notice-info mb-5" role="status"><AudioLines :size="17" class="mt-0.5 shrink-0" />结束练习后可{{ simultaneous ? '同步回听、导出双轨音频' : '生成原译融合音频' }}并识别文稿。</p>
 
-    <section class="ai-toolbar" aria-label="AI 诊断工具栏">
-      <div class="ai-toolbar-heading"><div><p class="type-meta">诊断工具</p><h2 class="type-section mt-1">AI 全文诊断</h2></div><p class="type-caption muted">音频与诊断结果保存在本地</p></div>
+    <section v-show="showAI" id="analysis" class="ai-toolbar" aria-label="AI 诊断工具栏">
+      <div class="ai-toolbar-heading"><div><p class="type-meta">诊断范围</p><h2 class="type-section mt-1">{{ selectedForAI ? "片段 " + selectedForAI.seqIndex : "AI 全文诊断" }}</h2></div><button v-if="selectedForAI" type="button" class="btn-ghost" :disabled="!!busy" @click="configureAnalysis()">切换到全文</button></div>
       <div class="flex flex-wrap items-end gap-3">
-        <label class="form-label min-w-[152px] flex-1 type-meta">大语言模型<select v-model="profileID" class="field type-caption" :disabled="!!busy || !!batch || !profiles.length"><option value="" disabled>未配置模型</option><option v-for="item in profiles" :key="item.id" :value="item.id">{{ item.name }}</option></select></label>
+        <label class="form-label min-w-[152px] flex-1 type-meta">大语言模型<select id="analysis-profile" v-model="profileID" class="field type-caption" :disabled="!!busy || !!batch || !profiles.length"><option value="" disabled>未配置模型</option><option v-for="item in profiles" :key="item.id" :value="item.id">{{ item.name }}</option></select></label>
         <label class="form-label min-w-[152px] flex-1 type-meta">提示词模板<select v-model="templateID" class="field type-caption" :disabled="!!busy || !!batch || !templates.length"><option value="" disabled>未配置模板</option><option v-for="item in templates" :key="item.id" :value="item.id">{{ item.name }}</option></select></label>
-        <button v-if="profiles.length && templates.length" type="button" class="btn-primary min-h-[41px]" title="使用所选模型诊断全部片段" :disabled="!profileID || !templateID || !analyzable.length || !!busy || !!batch || processing || suspended" @click="analyze()"><LoaderCircle v-if="batch" :size="17" class="animate-spin" /><Sparkles v-else :size="17" />{{ batch ? `诊断中 ${batch.current}/${batch.total}` : 'AI 全文诊断' }}</button>
+        <button v-if="profiles.length && templates.length" type="button" class="btn-primary min-h-[41px]" title="使用所选模型和提示词开始诊断" :disabled="!profileID || !templateID || !analyzable.length || !!busy || !!batch || processing || suspended" @click="analyze(selectedForAI)"><LoaderCircle v-if="batch" :size="17" class="animate-spin" /><Sparkles v-else :size="17" />{{ batch ? `诊断中 ${batch.current}/${batch.total}` : selectedForAI ? '开始本段诊断' : '开始全文诊断' }}</button>
         <button v-else type="button" class="btn-primary min-h-[41px]" title="配置 AI 诊断模型" @click="emit('profiles')"><Settings2 :size="16" />配置诊断模型</button>
       </div>
-      <p class="ai-connection-note type-caption muted">AI 诊断会将本段原文、译文及上下文发送至所选模型接口；使用远程接口时需要联网。</p>
+      <p class="ai-connection-note type-caption muted">{{ selectedForAI ? '本段' : '各段' }}原文、译文及上下文将发送至 {{ profiles.find(p => p.id === profileID)?.name || '所选模型' }}。远程服务会接收这些文字，录音保留在本机。</p>
       <p v-if="batchMessage" class="muted type-caption" role="status">{{ batchMessage }}</p>
       <p v-else-if="!loading && segments.length && !analyzable.length" class="quiet type-caption">原文与译文均有识别文本后，即可开始 AI 诊断。</p>
     </section>
@@ -353,6 +390,9 @@ onBeforeUnmount(() => {
       <audio ref="targetPlayer" preload="none" @timeupdate="playbackTime" @ended="playbackTime"></audio>
     </div>
 
+    <button v-if="awayFromPlayer && track" class="floating-pill return-to-track" type="button" @click="reviewList?.querySelector('.review-player')?.scrollIntoView({ block:'center' })">
+      <AudioLines :size="16"/>片段 {{ track.index }} · {{ reviewTrackLabel[track.kind] }} {{ clock(position) }} · 返回播放条
+    </button>
     <div v-if="loading" class="surface quiet flex min-h-32 items-center justify-center gap-2"><LoaderCircle :size="18" class="animate-spin" />正在读取复盘片段</div>
     <div v-else-if="!segments.length" class="surface flex flex-col items-start gap-4 p-7"><p class="muted">本场练习还没有录音片段。</p><button class="btn-primary" type="button" aria-label="返回练习室" title="返回练习室" @click="emit('studio')"><Mic :size="16" />返回练习室</button></div>
     <div v-else ref="reviewList" class="relative [overflow-anchor:none]" role="list" aria-label="复盘片段" :style="{ height: `${reviewHeight}px` }">
@@ -363,12 +403,12 @@ onBeforeUnmount(() => {
             <LoaderCircle v-if="buffering" :size="18" class="animate-spin" /><Pause v-else-if="playing" :size="18" /><Play v-else :size="18" />
           </button>
           <span class="review-play-source">{{ reviewTrackLabel[track.kind] }}<small>片段 {{ String(track.index).padStart(2, '0') }}</small></span>
-          <input type="range" class="review-range" :value="position" min="0" :max="Math.max(1, track.end - track.start)" :aria-label="`${reviewTrackLabel[track.kind]}回听进度`" @pointerdown="scrubbing = true" @pointerup="finishScrubbing" @pointercancel="finishScrubbing" @input="seekTrack(Number(($event.target as HTMLInputElement).value))" @change="finishScrubbing" @blur="finishScrubbing">
+          <input type="range" class="review-range" :aria-valuetext="clock(position,true)" :value="position" min="0" :max="Math.max(1, track.end - track.start)" :aria-label="`${reviewTrackLabel[track.kind]}回听进度`" @pointerdown="scrubbing = true" @pointerup="finishScrubbing" @pointercancel="finishScrubbing" @input="seekTrack(Number(($event.target as HTMLInputElement).value))" @change="finishScrubbing" @blur="finishScrubbing">
           <span class="review-clock number" aria-live="off">{{ clock(position, true) }} <span aria-hidden="true">/</span> {{ clock(track.end - track.start, true) }}</span>
         </div>
         <header class="review-card-heading">
           <div class="flex flex-wrap items-center gap-2.5"><h2 class="type-section">片段 <span class="number">{{ String(segment.seqIndex).padStart(2, '0') }}</span></h2><span class="pill" :class="segment.asrStatus === 'done' ? 'pill-green' : segment.asrStatus === 'failed' ? 'pill-rose' : 'pill-indigo'">{{ asrLabel[segment.asrStatus] }}</span></div>
-          <button v-if="canAnalyze(segment) && profileID && templateID" type="button" class="btn-ghost" :title="report ? '重新运行本段 AI 诊断' : '运行本段 AI 诊断'" :disabled="!!busy || !!batch || processing || suspended" @click="analyze(segment)">
+          <button v-if="canAnalyze(segment) && profileID && templateID" type="button" class="btn-ghost" :title="report ? '重新运行本段 AI 诊断' : '运行本段 AI 诊断'" :disabled="!!busy || !!batch || processing || suspended" @click="configureAnalysis(segment)">
             <LoaderCircle v-if="busy === segment.id" :size="15" class="animate-spin" /><RotateCcw v-else-if="report" :size="15" /><Sparkles v-else :size="15" />{{ busy === segment.id ? '诊断中…' : report ? '重新诊断' : '诊断本段' }}
           </button>
         </header>
@@ -404,13 +444,14 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.review-page { --type-body: .9375rem; max-width: 1040px; }
+.return-to-track { position:fixed; z-index:8; bottom:18px; right:var(--page-gutter); display:flex; align-items:center; gap:8px; color:rgb(var(--accent-text)); padding:12px 16px; max-width:calc(100vw - var(--sidebar-width) - 40px); }
+.review-page { --type-body: var(--type-transcript); max-width: 1040px; }
 .review-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
 .review-actions .btn, .review-actions summary { max-width: 100%; }
-.export-options { max-width: min(280px, calc(100vw - 48px)); }
+.export-options { width:min(254px,calc(100vw - var(--sidebar-width) - 48px)); max-height:55vh; overflow:auto; }
 .track-export { flex-direction: column; align-items: flex-start; gap: 2px; white-space: nowrap; color: rgb(var(--text-primary)); }
 .track-export small { font-size: var(--type-meta); font-weight: 400; color: rgb(var(--text-secondary)); }
-.pipeline-card, .ai-toolbar { display: grid; gap: 18px; margin-bottom: 20px; padding: 20px; border: 1px solid rgb(var(--separator)); border-radius: 16px; background: rgb(var(--bg-surface)); }
+.pipeline-card, .ai-toolbar { display: grid; gap: 10px; margin-bottom: 12px; padding: 8px 16px; border: 1px solid rgb(var(--separator)); border-radius: 16px; background: rgb(var(--bg-surface)); }
 .pipeline-heading, .ai-toolbar-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
 .pipeline-steps { display: grid; grid-template-columns: minmax(0, 1fr) minmax(24px, .16fr) minmax(0, 1fr); align-items: center; gap: 12px; }
 .pipeline-step { display: flex; min-width: 0; align-items: center; gap: 11px; color: rgb(var(--text-tertiary)); }
@@ -430,7 +471,7 @@ onBeforeUnmount(() => {
 .pipeline-status .progress-track { height: 6px; }
 .pipeline-status .progress-fill { display: block; }
 .progress-indeterminate .progress-fill { animation: review-progress 1.1s ease-in-out infinite alternate; }
-.ai-toolbar { gap: 14px; background: rgb(var(--bg-window)); }
+.ai-toolbar { gap: 14px; padding:16px; }
 .ai-toolbar-heading { align-items: baseline; }
 .ai-connection-note { max-width: 76ch; }
 .review-card { border-radius: 16px; border-color: rgb(var(--separator)); box-shadow: 0 1px 2px rgb(var(--text-primary) / .025); transition: border-color .16s, box-shadow .16s; }

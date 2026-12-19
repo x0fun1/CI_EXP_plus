@@ -148,7 +148,9 @@ onBeforeUnmount(() => {
         <h2 id="asr-models-title" class="type-section">语音识别模型</h2>
         <p class="muted mt-1.5 text-sm leading-relaxed">下载后可离线识别原文与译文。识别在本机完成。</p>
       </div>
+      <details class="min-w-36"><summary class="accent type-caption py-2">下载来源</summary>
       <label class="form-label min-w-[144px]" for="asr-mirror">下载源<select id="asr-mirror" v-model="mirror" class="field"><option value="default">默认源</option><option value="mirror">国内镜像</option></select></label>
+      </details>
     </div>
     <p v-if="error" class="notice-error" role="alert"><TriangleAlert :size="17" class="mt-0.5 shrink-0" aria-hidden="true" />{{ error }}</p>
     <div v-if="loading" class="notice-info" role="status"><LoaderCircle :size="17" class="shrink-0 animate-spin" aria-hidden="true" />正在读取本地模型…</div>
@@ -161,7 +163,7 @@ onBeforeUnmount(() => {
         <template #icon><AudioLines :size="20" /></template>
         <template #badges><span v-if="model.isActive && model.status === 'ready'" class="pill pill-indigo">当前使用中</span></template>
         <template v-if="model.status === 'ready' && model.modelDir" #details>
-          <dl class="grid min-w-0 gap-1 sm:grid-cols-[72px_minmax(0,1fr)]"><dt class="quiet">模型位置</dt><dd class="number min-w-0 select-text [overflow-wrap:anywhere]">{{ model.modelDir }}</dd></dl>
+          <details><summary class="muted type-meta">模型位置</summary><p class="number mt-2 select-text [overflow-wrap:anywhere]">{{ model.modelDir }}</p></details>
         </template>
         <template #actions>
           <button v-if="installing(model) || requesting.has(model.id)" type="button" class="btn" :disabled="!installing(model) || canceling.has(model.id)" @click="cancelDownload(model)"><X :size="15" aria-hidden="true" />{{ canceling.has(model.id) ? '正在取消…' : '取消下载' }}</button>

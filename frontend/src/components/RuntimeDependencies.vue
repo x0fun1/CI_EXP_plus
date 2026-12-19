@@ -91,7 +91,7 @@ onBeforeUnmount(() => {
   <section class="grid gap-4" aria-label="运行依赖">
     <DownloadStatus
       title="FFmpeg 运行依赖"
-      description="用于音视频导入、播放兼容、复盘识别与音频导出。应用优先使用本地托管版本，也支持系统 PATH 中的版本。"
+      description="用于导入音视频、录制 MP3、复盘和导出。优先使用应用托管版本。"
       :status="loading ? '正在检测' : statusLabel"
       :tone="tone"
       :active="isInstalling || busy"
@@ -103,17 +103,17 @@ onBeforeUnmount(() => {
         <div class="grid gap-2">
           <p class="quiet type-caption">当前平台：<span class="number">{{ info?.platform || '正在检测…' }}</span>。支持平台使用固定版本 v9.1；安装前校验 SHA-256，并确认两个工具均可运行。</p>
           <p v-if="info?.status === 'ready'" class="quiet text-sm" role="status">版本 {{ info.version }} · {{ info.source === 'managed' ? '应用本地托管' : info.source === 'mixed' ? '应用与系统混合来源' : '系统 PATH' }}</p>
-          <template v-if="info?.status === 'ready'">
+          <details v-if="info?.status === 'ready'"><summary class="muted type-meta">查看工具位置</summary>
             <p class="type-caption min-w-0 break-all"><span class="quiet">ffmpeg</span><br><span class="number">{{ info.ffmpegPath }}</span></p>
             <p class="type-caption min-w-0 break-all"><span class="quiet">ffprobe</span><br><span class="number">{{ info.ffprobePath }}</span></p>
-          </template>
+          </details>
         </div>
       </template>
       <template #actions>
         <button v-if="isInstalling || busy" type="button" class="btn" :disabled="canceling" @click="cancel">
           <X :size="15" aria-hidden="true" />{{ canceling ? '正在取消…' : '取消下载' }}
         </button>
-        <button v-else type="button" class="btn-primary" :disabled="loading || !info?.canDownload" @click="download">
+        <button v-else type="button" :class="info?.status === 'ready' ? 'btn' : 'btn-primary'" :disabled="loading || !info?.canDownload" @click="download">
           <LoaderCircle v-if="loading || busy" :size="16" class="animate-spin" aria-hidden="true" /><Download v-else :size="16" aria-hidden="true" />
           {{ info?.status === 'ready' && info.source === 'managed' ? '重新安装托管版本' : info?.status === 'ready' ? '安装托管版本' : '下载并安装 FFmpeg' }}
         </button>

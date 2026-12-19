@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
-import { Archive, ArrowDownAZ, ArrowUpAZ, AudioLines, Check, ChevronRight, CircleCheck, Clock3, Columns2, Film, Folder, FolderInput, FolderOpen, FolderPlus, LibraryBig, LoaderCircle, Pencil, Play, RotateCcw, Trash2, Upload, X } from 'lucide-vue-next'
+import { Archive, Ellipsis, LayoutGrid, List, Search, ArrowDownAZ, ArrowUpAZ, AudioLines, Check, ChevronRight, CircleCheck, Clock3, Columns2, Film, Folder, FolderInput, FolderOpen, FolderPlus, LibraryBig, LoaderCircle, Pencil, Play, RotateCcw, Trash2, Upload, X } from 'lucide-vue-next'
 import { clock, errorText, formatBytes, services, type Material, type MaterialFolder, type MaterialListing, type MaterialTrash, type PracticeMode, type Session } from '../api'
 import { allowsMaterialDrop, materialDragType, trashDaysRemaining, trashRetentionDays } from '../material_rules'
 import { useVirtualRows } from '../virtual_rows'
@@ -68,7 +68,19 @@ const moveFolderOptions = computed(() => {
   }
   return folderTree.value.map(folder => ({ folder, depth: depth.get(folder.id) ?? 0 }))
 })
-const allMaterialsSelected = computed(() => listing.value.materials.length > 0 && listing.value.materials.every(item => selectedMaterialIDs.value.has(item.id)))
+const query = ref('')
+const search = ref<HTMLInputElement>()
+const listView = ref(localStorage.getItem('library-view') === 'list')
+const compactRows = ref(false)
+const undoID = ref('')
+const matches = (item: { name: string }) => item.name.toLocaleLowerCase().includes(query.value.toLocaleLowerCase().trim())
+const materials = computed(() => listing.value.materials.filter(matches))
+const folders = computed(() => listing.value.folders.filter(matches))
+watch(query, () => {
+  selectedMaterialIDs.value = new Set()
+  selectionAnchor.value = ''
+})
+const allMaterialsSelected = computed(() => materials.value.length > 0 && materials.value.every(item => selectedMaterialIDs.value.has(item.id)))
 const trashItems = computed(() => [
   ...trash.value.folders.map(item => ({ kind: 'folder' as const, item })),
   ...trash.value.materials.map(item => ({ kind: 'material' as const, item })),
@@ -140,9 +152,15 @@ const columns = ref(1)
 const resizeGrid = () => {
   const width = gridRoot.value?.clientWidth ?? 0
   const scale = (parseFloat(getComputedStyle(document.documentElement).fontSize) || 16) / 16
-  cardHeight.value = Math.ceil(168 * scale)
+  compactRows.value = listView.value && width >= 610 * scale
+  cardHeight.value = Math.ceil((compactRows.value ? 88 : width < 320 * scale ? 220 : 176) * scale)
+  if (compactRows.value) { columns.value = 1; return }
   columns.value = Math.max(1, Math.min(3, Math.floor((width + cardGap) / (320 * scale + cardGap))))
 }
+watch(listView, value => {
+  localStorage.setItem('library-view', value ? 'list' : 'grid')
+  resizeGrid()
+})
 watch(gridRoot, (element, _previous, cleanup) => {
   if (!element) return
   const observer = new ResizeObserver(resizeGrid)
@@ -152,9 +170,43 @@ watch(gridRoot, (element, _previous, cleanup) => {
   cleanup(() => observer.disconnect())
 }, { flush: 'post' })
 const cards = computed(() => [
-  ...listing.value.folders.map(item => ({ kind: 'folder' as const, item })),
-  ...listing.value.materials.map(item => ({ kind: 'material' as const, item })),
+  ...folders.value.map(item => ({ kind: 'folder' as const, item })),
+  ...materials.value.map(item => ({ kind: 'material' as const, item })),
 ])
+type Card = typeof cards.value[number]
+const actions = ref<HTMLDialogElement>()
+const contextCard = shallowRef<Card>()
+function showActions(event: MouseEvent, card?: Card) {
+  if (pending.value || !actions.value) return
+  contextCard.value = card
+  const menu = actions.value
+  const rect = (event.currentTarget as HTMLElement).getBoundingClientRect()
+  const x = card && event.clientX ? event.clientX : rect.right - 192
+  const y = card && event.clientY ? event.clientY : rect.bottom
+  void nextTick(() => {
+    if (!mounted) return
+    menu.showModal()
+    menu.style.left = Math.max(8, Math.min(x, innerWidth - menu.offsetWidth - 8)) + 'px'
+    menu.style.top = Math.max(8, Math.min(y, innerHeight - menu.offsetHeight - 8)) + 'px'
+  })
+}
+function closeActions(event: MouseEvent) {
+  if ((event.target as Element).closest('button') || event.target === actions.value) actions.value?.close()
+}
+function findInFolder(event: KeyboardEvent) {
+  if (!inTrash.value && !dialog.value?.open && !actions.value?.open &&
+      (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f') {
+    event.preventDefault()
+    search.value?.focus()
+    search.value?.select()
+  }
+}
+function activityLabel(id: string) {
+  const record = listing.value.activity?.[id]
+  if (!record) return '尚未练习'
+  const date = Date.parse(record.last)
+  return record.count + ' 次练习' + (Number.isFinite(date) ? ' · 最近 ' + dates.format(date) : '')
+}
 const gridKeys = computed(() => Array.from({ length: Math.ceil(cards.value.length / columns.value) }, (_, i) => String(i)))
 const { rows: cardRows, total: gridHeight } = useVirtualRows(gridRoot, () => gridKeys.value, {
   get size() { return cardHeight.value }, gap: cardGap,
@@ -235,6 +287,7 @@ async function refreshAfterCleanup() {
 
 async function run(label: string, perform: () => Promise<void>, report = error) {
   if (pending.value) return
+  undoID.value = ''
   pending.value = label
   error.value = ''
   message.value = ''
@@ -247,6 +300,7 @@ async function run(label: string, perform: () => Promise<void>, report = error) 
 function openFolder(id: string) {
   clearDrag()
   return run('正在读取素材…', async () => {
+    query.value = ''
     await loadFolder(id)
     pageRoot.value?.closest('main')?.scrollTo(0, 0)
   })
@@ -356,10 +410,10 @@ function updateMaterialSelection(materialID: string, event: Event) {
   const input = event.currentTarget as HTMLInputElement
   const next = new Set(selectedMaterialIDs.value)
   if (input.checked && shiftSelection && selectionAnchor.value) {
-    const first = listing.value.materials.findIndex(item => item.id === selectionAnchor.value)
-    const last = listing.value.materials.findIndex(item => item.id === materialID)
+    const first = materials.value.findIndex(item => item.id === selectionAnchor.value)
+    const last = materials.value.findIndex(item => item.id === materialID)
     if (first >= 0 && last >= 0) {
-      for (let index = Math.min(first, last); index <= Math.max(first, last); index++) next.add(listing.value.materials[index].id)
+      for (let index = Math.min(first, last); index <= Math.max(first, last); index++) next.add(materials.value[index].id)
     } else next.add(materialID)
   } else if (input.checked) next.add(materialID)
   else next.delete(materialID)
@@ -378,8 +432,8 @@ function selectCurrentDirectory() {
 		selectionAnchor.value = ''
 		return
 	}
-	selectedMaterialIDs.value = new Set(listing.value.materials.map(item => item.id))
-	selectionAnchor.value = listing.value.materials[0]?.id ?? ''
+	selectedMaterialIDs.value = new Set(materials.value.map(item => item.id))
+	selectionAnchor.value = materials.value[0]?.id ?? ''
 }
 
 function moveToFolder(materialIDs: string[]) {
@@ -475,8 +529,18 @@ function moveToTrash(kind: 'folder' | 'material', item: Material | MaterialFolde
       else await api.SoftDeleteMaterial(item.id)
       await loadFolder()
       dialog.value?.close()
+      if (kind === 'material') undoID.value = item.id
       message.value = '已移入回收站。'
     },
+  })
+}
+
+function undoTrash() {
+  const id = undoID.value
+  if (id) void run('正在恢复…', async () => {
+    await services().MaterialService.RestoreMaterial(id)
+    await loadFolder()
+    message.value = '素材已恢复。'
   })
 }
 
@@ -563,6 +627,7 @@ function emptyTrash() {
 }
 
 onMounted(() => {
+  window.addEventListener('keydown', findInFolder)
   window.addEventListener('resize', resizeGrid)
   offTrashCleaned = window.runtime?.EventsOn?.('materials:trash-cleaned', () => {
     cleanupRefreshQueued = true
@@ -577,6 +642,7 @@ onMounted(() => {
   })
 })
 onBeforeUnmount(() => {
+  window.removeEventListener('keydown', findInFolder)
   window.removeEventListener('resize', resizeGrid)
   mounted = false
   offTrashCleaned?.()
@@ -586,10 +652,18 @@ onBeforeUnmount(() => {
 
 <template>
   <div ref="pageRoot" class="page-wrap library-page" :class="{ 'has-selection': !inTrash && selectedMaterialIDs.size > 0 }">
-    <header class="page-toolbar mb-5">
-      <div>
-        <h1 class="page-title type-title">{{ inTrash ? '回收站' : '素材库' }}</h1>
-        <p class="muted mt-2 type-caption">{{ inTrash ? '恢复最近删除的素材，或释放本地空间。' : '收好每一份练习素材，随时开始下一轮听译。' }}</p>
+    <header class="page-toolbar mb-1">
+      <h1 class="page-title">{{ inTrash ? '回收站' : '素材库' }}</h1>
+      <div v-if="!inTrash" class="toolbar-actions">
+        <label class="relative min-w-0">
+          <Search :size="15" class="quiet absolute left-3 top-3" />
+          <input ref="search" v-model="query" class="field h-10 w-52 max-w-full pl-9" type="search" aria-label="搜索当前目录" placeholder="搜索当前目录" aria-keyshortcuts="Control+f Meta+f">
+        </label>
+        <div class="flex rounded-lg border divider bg-surface" role="group" aria-label="素材视图">
+          <button type="button" class="icon-btn" title="网格视图" aria-label="网格视图" :aria-pressed="!listView" @click="listView = false"><LayoutGrid :size="16"/></button>
+          <button type="button" class="icon-btn" title="列表视图" aria-label="列表视图" :aria-pressed="listView" @click="listView = true"><List :size="17"/></button>
+        </div>
+        <button type="button" class="icon-btn" title="更多操作" aria-label="素材库更多操作" :disabled="!!pending" @click="showActions($event)"><Ellipsis :size="19"/></button>
       </div>
     </header>
 
@@ -608,16 +682,11 @@ onBeforeUnmount(() => {
         </template>
       </nav>
       <div v-if="!inTrash" class="library-actions" role="group" aria-label="素材库操作">
-        <button type="button" class="btn" :disabled="!!pending" :aria-label="sortOrder === 'asc' ? '按名称升序排列，切换为降序' : '按名称降序排列，切换为升序'" :title="sortOrder === 'asc' ? '当前按名称升序排列，点击切换为降序' : '当前按名称降序排列，点击切换为升序'" @click="toggleSortOrder">
-          <ArrowDownAZ v-if="sortOrder === 'asc'" :size="16" />
-          <ArrowUpAZ v-else :size="16" />
-          {{ sortOrder === 'asc' ? '名称 A→Z' : '名称 Z→A' }}
-        </button>
+
         <button type="button" class="btn" :disabled="!!pending" @click="editFolder()"><FolderPlus :size="16" />新建文件夹</button>
         <button type="button" class="btn-primary dropzone" :disabled="!!pending" title="导入素材或拖入本地音视频" @click="pickFiles">
           <Upload :size="16" />导入素材
         </button>
-        <button type="button" class="btn" :disabled="!!pending" @click="openLibraryLocation"><FolderOpen :size="16" aria-hidden="true" />打开素材库位置</button>
         <button type="button" class="btn" :disabled="!!pending" :aria-label="`打开回收站，${listing.trashCount} 项`" @click="openTrash">
           <Trash2 :size="16" aria-hidden="true" />回收站<span class="library-count number">{{ listing.trashCount }}</span>
         </button>
@@ -628,12 +697,15 @@ onBeforeUnmount(() => {
     </div>
 
     <div v-if="!inTrash" class="library-context mb-5">
-      <p class="muted type-caption"><span class="number">{{ listing.folders.length }}</span> 个文件夹<span aria-hidden="true" class="px-2">·</span><span class="number">{{ listing.materials.length }}</span> 个素材</p>
+      <p class="muted type-caption"><span class="number">{{ folders.length }}</span> 个文件夹<span aria-hidden="true" class="px-2">·</span><span class="number">{{ materials.length }}</span> 个素材</p>
       <div class="flex flex-wrap items-center gap-1.5">
+                <button type="button" class="btn-ghost" :disabled="!!pending" :aria-label="sortOrder === 'asc' ? '按名称升序排列，切换为降序' : '按名称降序排列，切换为升序'" :title="sortOrder === 'asc' ? '当前按名称升序排列，点击切换为降序' : '当前按名称降序排列，点击切换为升序'" @click="toggleSortOrder">
+          <ArrowDownAZ v-if="sortOrder === 'asc'" :size="16" />
+          <ArrowUpAZ v-else :size="16" />
+          {{ sortOrder === 'asc' ? '名称 A→Z' : '名称 Z→A' }}
+        </button>
         <button ref="selectionButton" type="button" class="btn-ghost" :disabled="!!pending" :aria-pressed="selectionMode" @click="setSelectionMode(!selectionMode)"><Check :size="15" />{{ selectionMode ? '退出多选' : '多选素材' }}</button>
-        <button v-if="selectionMode" type="button" class="btn-ghost" :disabled="!!pending || !listing.materials.length" @click="selectCurrentDirectory">{{ allMaterialsSelected ? '取消全选' : '全选当前目录' }}</button>
-        <span class="library-context-divider" aria-hidden="true"></span>
-        <button type="button" class="btn-ghost library-danger" :disabled="!!pending || (!listing.folder && !listing.folders.length && !listing.materials.length)" @click="clearLibrary"><Trash2 :size="15" />清空素材库</button>
+        <button v-if="selectionMode" type="button" class="btn-ghost" :disabled="!!pending || !materials.length" @click="selectCurrentDirectory">{{ allMaterialsSelected ? '取消全选' : query ? '全选搜索结果' : '全选当前目录' }}</button>
       </div>
     </div>
 
@@ -653,6 +725,7 @@ onBeforeUnmount(() => {
       <LoaderCircle v-if="pending" :size="16" class="accent animate-spin" />
       <CircleCheck v-else :size="16" class="text-[rgb(var(--positive))]" />
       {{ pending || message }}
+      <button v-if="undoID && !pending" class="btn-ghost accent" type="button" @click="undoTrash">撤销</button>
     </p>
 
     <template v-if="inTrash">
@@ -697,16 +770,20 @@ onBeforeUnmount(() => {
     </template>
 
     <template v-else>
-      <div v-if="!listing.folders.length && !listing.materials.length && !pending" class="surface dropzone empty-drop flex min-h-48 flex-col items-center justify-center gap-2.5 px-5 py-6 text-center">
+      <div v-if="!cards.length && query" class="surface p-8 text-center">
+        <p class="muted mb-3">当前目录没有匹配的文件夹或素材。</p>
+        <button class="btn" type="button" @click="query = ''">清除搜索</button>
+      </div>
+      <div v-else-if="!listing.folders.length && !listing.materials.length && !pending" class="surface dropzone empty-drop flex min-h-48 flex-col items-center justify-center gap-2.5 px-5 py-6 text-center">
         <Archive v-if="!listing.folder" :size="25" class="quiet" :stroke-width="1.55" />
         <Folder v-else :size="25" class="quiet" :stroke-width="1.55" />
         <p class="font-medium">{{ listing.folder ? '文件夹为空' : '暂无素材' }}</p>
         <p class="quiet text-xs">将本地音视频拖到这里，或选择「导入素材」。</p>
       </div>
-      <ul v-else ref="gridRoot" class="relative [overflow-anchor:none]" aria-label="素材和文件夹" :style="{ height: `${gridHeight}px` }">
+      <ul v-else ref="gridRoot" :class="{ 'list-view': compactRows }" class="relative [overflow-anchor:none]" aria-label="素材和文件夹" :style="{ height: `${gridHeight}px` }">
         <template v-for="{ card, row, index, style } in visibleCards" :key="`${card.kind}-${card.item.id}`">
           <li v-if="card.kind === 'folder'" class="surface folder-card drop-destination absolute flex min-w-0 flex-col"
-            :style="style" :data-virtual-row="row" :aria-setsize="cards.length" :aria-posinset="index + 1"
+            @contextmenu.prevent="showActions($event, card)" :style="style" :data-virtual-row="row" :aria-setsize="cards.length" :aria-posinset="index + 1"
             :class="{ 'drop-active': dropTarget === card.item.id }" @dragenter="dragOver($event, card.item.id)" @dragover="dragOver($event, card.item.id)"
             @dragleave="dragLeave($event, card.item.id)" @drop="dropMaterial($event, card.item.id)">
             <button type="button" class="folder-open flex w-full min-w-0 items-center gap-3 rounded-xl px-2 py-2 text-left" :disabled="!!pending"
@@ -724,7 +801,7 @@ onBeforeUnmount(() => {
             </div>
           </li>
           <li v-else class="surface material-card absolute flex min-w-0 flex-col"
-            :style="style" :data-virtual-row="row" :aria-setsize="cards.length" :aria-posinset="index + 1"
+            @contextmenu.prevent="showActions($event, card)" :style="style" :data-virtual-row="row" :aria-setsize="cards.length" :aria-posinset="index + 1"
             :class="{ 'cursor-grab': !pending, 'opacity-50': dragging?.id === card.item.id }"
             :draggable="!pending" @dragstart="beginDrag($event, card.item)" @dragend="clearDrag">
             <div class="flex min-w-0 items-center gap-3 px-2 py-2">
@@ -733,7 +810,8 @@ onBeforeUnmount(() => {
               <span class="material-kind"><Film v-if="card.item.mediaType === 'video'" :size="21" aria-hidden="true" /><AudioLines v-else :size="21" aria-hidden="true" /></span>
               <div class="min-w-0 flex-1">
                 <h2 class="truncate font-semibold" :title="card.item.name">{{ card.item.name }}</h2>
-                <p class="quiet mt-1 flex flex-wrap items-center gap-x-2 type-meta"><span>{{ card.item.mediaType === 'video' ? '视频素材' : '音频素材' }}</span><span aria-hidden="true">·</span><span class="number">{{ clock(card.item.durationMs) }}</span><span class="number">{{ formatBytes(card.item.sizeBytes) }}</span></p>
+                <p class="quiet mt-1 flex items-center gap-x-2 type-meta truncate"><span>{{ card.item.mediaType === 'video' ? '视频素材' : '音频素材' }}</span><span aria-hidden="true">·</span><span class="number">{{ clock(card.item.durationMs) }}</span><span class="number">{{ formatBytes(card.item.sizeBytes) }}</span></p>
+                <p class="muted type-meta mt-0.5 truncate" :title="activityLabel(card.item.id)">{{ activityLabel(card.item.id) }}</p>
               </div>
             </div>
             <div class="mt-2 flex flex-wrap items-center justify-between gap-2">
@@ -749,6 +827,24 @@ onBeforeUnmount(() => {
       </ul>
     </template>
 
+    <dialog ref="actions" aria-label="更多操作" class="action-menu dialog-panel" @click.capture="closeActions">
+      <div class="grid gap-1">
+        <template v-if="!contextCard">
+          <button class="btn-ghost" type="button" @click="openLibraryLocation"><FolderOpen :size="16" />打开素材库位置</button>
+          <button class="btn-ghost library-danger" type="button" @click="clearLibrary"><Trash2 :size="16"/>清空素材库</button>
+        </template>
+        <template v-else-if="contextCard.kind === 'material'">
+          <button class="btn-ghost" type="button" @click="practice(contextCard.item)">开始练习</button>
+          <button class="btn-ghost" type="button" @click="emit('compare', contextCard.item)">练习记录与对比</button>
+          <button class="btn-ghost" type="button" @click="moveToFolder([contextCard.item.id])">移动到文件夹</button>
+        </template>
+        <template v-else>
+          <button class="btn-ghost" type="button" @click="openFolder(contextCard.item.id)">打开文件夹</button>
+          <button class="btn-ghost" type="button" @click="editFolder(contextCard.item)">重命名文件夹</button>
+        </template>
+        <button v-if="contextCard" type="button" class="btn-ghost library-danger" @click="moveToTrash(contextCard.kind, contextCard.item)">移入回收站</button>
+      </div>
+    </dialog>
     <dialog ref="dialog" aria-labelledby="material-dialog-title" :aria-describedby="request?.kind === 'confirm' ? 'material-dialog-description' : undefined"
       class="dialog-panel surface m-auto w-[min(460px,calc(100vw-32px))] p-6" @cancel.prevent="closeDialog" @close="dialogClosed">
       <form v-if="request" @submit.prevent="confirmDialog">
@@ -884,4 +980,13 @@ onBeforeUnmount(() => {
 @media (prefers-reduced-motion: reduce) {
   .drop-destination, .folder-card, .material-card, .selection-pill-enter-active, .selection-pill-leave-active { transition: none; }
 }
+.action-menu { position: fixed; inset: auto; margin: 0; padding: 6px; min-width: 192px; border-radius: 13px; }
+.action-menu::backdrop { background: transparent; }
+.action-menu button { justify-content: flex-start; }
+.icon-btn[aria-pressed="true"] { color: rgb(var(--accent-text)); background: rgb(var(--accent) / .1); }
+.library-context { flex-wrap:wrap; gap:4px; }
+.list-view > li { flex-direction: row; gap: 8px; align-items: center; padding: 6px 12px; border-radius: 12px; }
+.list-view > li > :first-child { flex:1; min-width:0; padding-block:0; }
+.list-view > li > :last-child { margin:0; flex-wrap:nowrap; }
+.library-page .type-meta { font-size:var(--type-meta); }
 </style>

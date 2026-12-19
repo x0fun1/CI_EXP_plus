@@ -209,6 +209,27 @@ func (s *MaterialService) ListMaterialsAndFolders(folderID string) (model.Materi
 	if err != nil {
 		return model.MaterialListing{}, err
 	}
+	// One grouped query for the directory. Do not load full histories per card.
+	rows, err := tx.QueryContext(ctx, `SELECT s.material_id, COUNT(*), COALESCE(strftime('%Y-%m-%dT%H:%M:%SZ',MAX(s.updated_at)), '')
+		FROM sessions s JOIN materials m ON m.id=s.material_id
+		WHERE COALESCE(m.folder_id,'')=? AND m.is_deleted=0
+		AND EXISTS (SELECT 1 FROM segments WHERE session_id=s.id) GROUP BY s.material_id`, folderID)
+	if err != nil {
+		return model.MaterialListing{}, err
+	}
+	defer rows.Close()
+	out.Activity = make(map[string]model.PracticeActivity)
+	for rows.Next() {
+		var id string
+		var activity model.PracticeActivity
+		if err := rows.Scan(&id, &activity.Count, &activity.Last); err != nil {
+			return model.MaterialListing{}, err
+		}
+		out.Activity[id] = activity
+	}
+	if err := rows.Err(); err != nil {
+		return model.MaterialListing{}, err
+	}
 	sortMaterialFolders(out.Folders, direction)
 	sortMaterials(out.Materials, direction)
 	err = tx.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM materials WHERE is_deleted=1)

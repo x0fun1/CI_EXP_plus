@@ -33,6 +33,42 @@ const sides = computed(() => pair.value.map((id, index) => {
   return { id, letter: index ? 'B' : 'A', stats: stats.value[index], session: history.value.find(s => s.id === id),
     clip, report: clip ? reportFor(clip) : null }
 }))
+const sameRange = computed(() => {
+  const [a,b] = selected.value?.clips ?? []
+  return !!a && !!b && a.sourceStartMs === b.sourceStartMs && a.sourceEndMs === b.sourceEndMs
+})
+const shared = computed(() => {
+  const [a,b] = selected.value?.clips ?? []
+  return sameRange.value && a?.sourceText.trim() && a.sourceText === b?.sourceText ? a : undefined
+})
+const changes = computed(() => {
+  const [a,b] = sides.value
+  if (!sameRange.value || !a.report || !b.report || a.session?.practiceMode !== b.session?.practiceMode) return []
+  return [
+    ['评分', b.report.score - a.report.score],
+    ['漏译', b.report.omissions.length - a.report.omissions.length],
+    ['错译', b.report.mistranslations.length - a.report.mistranslations.length],
+  ].map(([label,n]) => label + ' ' + (Number(n) > 0 ? '+' : '') + n)
+})
+const sequence = ref('')
+function stopSequence() {
+  sequence.value = ''
+  stopPlayback()
+}
+async function playSequence(second = false) {
+  const clip = sides.value[second ? 1 : 0].clip
+  if (!clip) return
+  stopPlayback()
+  sequence.value = clip.id
+  await playTrack(clip, 'target')
+  if (sequence.value === clip.id && !playing.value) sequence.value = ''
+}
+function finishedTarget() {
+  playbackTime()
+  if (!targetPlayer.value?.ended || sequence.value !== track.value?.id) return
+  if (sequence.value === sides.value[0].clip?.id) void playSequence(true)
+  else sequence.value = ''
+}
 const disabled = computed(() => busy.value || props.opening)
 let active = true
 let request = 0
@@ -47,7 +83,7 @@ async function refresh(focus?: string) {
 
 async function loadPair() {
   const seq = ++request
-  stopPlayback()
+  stopSequence()
   current.value = 0
   reading.value = true
   tracks.value = [[], []]
@@ -71,7 +107,7 @@ function receive(clip: Segment) {
 }
 
 watch(pair, loadPair, { deep: true })
-watch(current, stopPlayback)
+watch(current, stopSequence)
 onMounted(async () => {
   off.push(window.runtime.EventsOn<Segment>('asr:updated', receive), window.runtime.EventsOn<Segment>('analysis:updated', receive))
   try { await refresh(props.focus) }
@@ -82,7 +118,7 @@ onBeforeUnmount(() => { active = false; request++; off.forEach(dispose => dispos
 
 async function repeat() {
   if (disabled.value) return
-  stopPlayback()
+  stopSequence()
   busy.value = true
   error.value = ''
   try {
@@ -96,7 +132,7 @@ async function repeat() {
 }
 
 function askDelete(row: SessionSummary) {
-  stopPlayback()
+  stopSequence()
   deleting.value = row
   dialog.value?.showModal()
 }
@@ -128,14 +164,14 @@ async function remove() {
       <div class="flex min-w-0 items-center gap-3">
         <button type="button" class="icon-btn" aria-label="返回上一页" title="返回上一页" :disabled="disabled" @click="emit('back')"><ArrowLeft :size="19" /></button>
         <div class="min-w-0"><h1 class="page-title">多次练习对比</h1>
-          <p class="muted type-caption mt-1 truncate" :title="title">{{ title }}</p>
+          <p class="muted type-meta mt-1">{{ recorded.length }} 次有录音的练习</p>
         </div>
       </div>
       <button type="button" class="btn-primary" :disabled="disabled || loading" @click="repeat"><RotateCcw :size="15" />{{ history.length ? '再练一次' : '开始练习' }} · {{ practiceLabel[practiceMode] }}</button>
     </header>
     <RuntimeErrorNotice v-if="error" :message="error" class="mb-4" />
     <audio ref="sourcePlayer" preload="none" @timeupdate="playbackTime" @ended="playbackTime"></audio>
-    <audio ref="targetPlayer" preload="none" @timeupdate="playbackTime" @ended="playbackTime"></audio>
+    <audio ref="targetPlayer" preload="none" @timeupdate="playbackTime" @ended="finishedTarget" @error="sequence = ''"></audio>
     <div v-if="loading" class="muted py-12 text-center" role="status">正在读取练习记录…</div>
     <template v-else>
       <div v-if="!recorded.length" class="surface grid justify-items-center gap-3 px-4 py-10 text-center">
@@ -150,7 +186,22 @@ async function remove() {
             <option v-for="(range, i) in ranges" :key="range.start" :value="i">{{ i + 1 }} · {{ clock(range.start, true) }} – {{ clock(range.end, true) }}</option>
           </select>
           <button type="button" class="icon-btn" :disabled="current + 1 >= ranges.length" aria-label="下一区间" @click="current++"><ChevronRight :size="17" /></button>
-          <button type="button" class="btn-ghost ml-auto" v-if="pair[1]" :disabled="reading" @click="pair = [pair[1], pair[0]]"><ArrowLeftRight :size="15" />交换两侧</button>
+          <button v-if="pair[1]" class="btn ml-auto" type="button" :disabled="reading || !sides.every(s => s.clip?.targetAudioPath)" @click="sequence ? stopSequence() : playSequence()">
+            <Pause v-if="sequence" :size="15"/><Play v-else :size="15"/>{{ sequence ? '停止连听' : '连听 A → B' }}
+          </button>
+          <button type="button" class="btn-ghost" v-if="pair[1]" :disabled="reading" @click="pair = [pair[1], pair[0]]"><ArrowLeftRight :size="15" />交换两侧</button>
+        </div>
+        <div v-if="shared" class="surface mb-3 p-2">
+          <button type="button" class="clip" aria-label="回听共同原文" :data-selected="track?.kind === 'source'" @click="sequence = ''; playTrack(shared, 'source')">
+            <span class="accent type-meta flex items-center gap-2">
+              <Pause v-if="track?.kind === 'source' && playing" :size="15"/><Play v-else :size="15"/>共同原文
+            </span>
+            <span class="mt-1 block whitespace-pre-wrap">{{ shared.sourceText }}</span>
+          </button>
+          <input v-if="track?.kind === 'source'" class="w-full" aria-label="共同原文回听进度" type="range" min="0" :max="track.end - track.start" :value="position" @input="seekTrack(Number(($event.target as HTMLInputElement).value))">
+        </div>
+        <div v-if="changes.length" class="mb-3 flex flex-wrap items-center gap-2 type-meta muted">
+          同一区间 · B 相比 A <span v-for="change in changes" :key="change" class="pill">{{ change }}</span>
         </div>
         <div class="grid gap-4 md:grid-cols-2">
           <section v-for="(side, index) in sides" :key="side.letter" :aria-label="'练习 ' + side.letter" class="surface flex min-w-0 flex-col overflow-hidden">
@@ -171,14 +222,14 @@ async function remove() {
                 </div>
               </div>
               <div v-if="reading" class="muted p-5" role="status">正在读取片段…</div>
-              <div v-else-if="side.clip" class="p-4">
+              <div v-else-if="side.clip" class="flex flex-1 flex-col p-4">
                 <div class="muted type-caption mb-3 flex flex-wrap justify-between gap-1">
                   <span>片段 {{ side.clip.seqIndex }}</span><span class="number">{{ clock(side.clip.sourceStartMs, true) }} – {{ clock(side.clip.sourceEndMs, true) }}</span>
                 </div>
-                <div v-for="kind in reviewTrackKinds" :key="kind" class="mb-2">
+                <div v-for="kind in shared ? (['target'] as const) : reviewTrackKinds" :key="kind" class="mb-2">
                   <button type="button" class="clip" :data-selected="track?.id === side.clip.id && track.kind === kind"
                     :aria-label="'回听 ' + side.letter + ' ' + reviewTrackLabel[kind]" :disabled="kind === 'target' && !side.clip.targetAudioPath"
-                    @click="playTrack(side.clip, kind)">
+                    @click="sequence = ''; playTrack(side.clip, kind)">
                     <span class="accent type-meta flex items-center gap-2">
                       <LoaderCircle v-if="buffering && track?.id === side.clip.id && track.kind === kind" class="animate-spin" :size="14" />
                       <Pause v-else-if="playing && track?.id === side.clip.id && track.kind === kind" :size="14" /><Play v-else :size="14" />
@@ -192,14 +243,13 @@ async function remove() {
                     <span class="number">{{ clock(position, true) }}</span>
                   </div>
                 </div>
-                <div v-if="side.report" class="mt-4 flex flex-wrap gap-2">
+                <div v-if="side.report" class="mt-auto flex flex-wrap gap-2 pt-3">
                   <span class="pill pill-indigo">本段 AI {{ side.report.score }}/100</span><span class="pill">漏译 {{ side.report.omissions.length }}</span><span class="pill">错译 {{ side.report.mistranslations.length }}</span>
                 </div>
               </div>
               <p v-else class="muted p-5">这次练习未覆盖所选区间。</p>
               <footer class="mt-auto flex flex-wrap items-center justify-between gap-2 px-4 pb-4">
                 <button type="button" class="btn" :disabled="disabled" @click="emit('review', side.session)">查看复盘<ChevronRight :size="14" /></button>
-                <button type="button" class="icon-btn hover-danger" :aria-label="'删除练习 ' + side.letter" title="删除这次练习" :disabled="disabled" @click="askDelete(side.session)"><Trash2 :size="16" /></button>
               </footer>
             </template>
             <div v-else class="flex flex-1 flex-col items-center justify-center gap-3 px-6 py-10 text-center">
@@ -214,11 +264,12 @@ async function remove() {
         <h2 class="type-section mb-3">全部练习 <span class="pill">{{ history.length }}</span></h2>
         <ul class="surface divide-y divide-[rgb(var(--separator))]">
           <li v-for="row in history" :key="row.id" class="flex flex-wrap items-center gap-3 px-4 py-3">
+            <span v-if="pair.includes(row.id)" class="pill pill-indigo">{{ row.id === pair[0] ? 'A' : 'B' }}</span>
             <span class="type-caption">{{ labels.get(row.id) }}</span><span class="pill">{{ sessionLabel[row.status] }} · {{ row.segmentCount }} 段</span>
             <div class="ml-auto flex items-center">
               <button v-if="row.status !== 'completed'" type="button" class="btn-ghost" :disabled="disabled" @click="emit('practice', row)">{{ row.status === 'draft' ? '开始练习' : '继续练习' }}</button>
               <button v-if="row.segmentCount" type="button" class="btn-ghost" :disabled="disabled" @click="emit('review', row)">进入复盘</button>
-              <button type="button" class="icon-btn hover-danger" :aria-label="'删除 ' + labels.get(row.id)" title="删除这次练习" :disabled="disabled" @click="askDelete(row)"><Trash2 :size="16" /></button>
+              <button type="button" class="icon-btn hover-danger" :aria-label="pair.includes(row.id) ? '删除练习 ' + (row.id === pair[0] ? 'A' : 'B') : '删除 ' + labels.get(row.id)" title="删除这次练习" :disabled="disabled" @click="askDelete(row)"><Trash2 :size="16" /></button>
             </div>
           </li>
         </ul>
@@ -239,6 +290,7 @@ async function remove() {
 <style scoped>
 .letter { display: grid; width: 32px; height: 32px; place-items: center; border-radius: 10px; background: rgb(var(--accent) / .12); color: rgb(var(--accent-text)); font-weight: 700; }
 section:nth-child(2) .letter { color: rgb(var(--positive)); background: rgb(var(--positive) / .10); }
+.clip, .clip .type-body { font-size:var(--type-transcript); line-height:1.7; }
 .clip { display: block; width: 100%; padding: 12px; border-radius: 12px; text-align: left; overflow-wrap: anywhere; background: rgb(var(--raised) / .65); border: 1px solid transparent; }
 .clip:hover, .clip[data-selected="true"] { background: rgb(var(--accent) / .06); border-color: rgb(var(--accent) / .28); }
 </style>

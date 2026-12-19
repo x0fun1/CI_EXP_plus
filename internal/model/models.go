@@ -23,7 +23,8 @@ type Session struct {
 
 type SessionSummary struct {
 	Session
-	SegmentCount int `json:"segmentCount"`
+	SegmentCount int   `json:"segmentCount"`
+	SavedEndMs   int64 `json:"savedEndMs"`
 }
 
 type Segment struct {

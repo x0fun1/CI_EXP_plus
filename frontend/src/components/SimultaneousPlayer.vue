@@ -72,7 +72,7 @@ function ended() {
 </script>
 
 <template>
-  <section class="surface mb-5 grid gap-4 p-5" aria-labelledby="sim-listen-title">
+  <section class="surface mb-3 grid gap-2 px-4 py-3" aria-labelledby="sim-listen-title">
     <div class="flex flex-wrap items-center justify-between gap-3">
       <div class="flex flex-wrap items-center gap-2">
         <Headphones class="accent" :size="18" aria-hidden="true" />

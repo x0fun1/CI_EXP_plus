@@ -53,6 +53,17 @@ const variables = ['{{source_text}}', '{{target_text}}', '{{context_history}}']
 
 watch(() => props.initialTab, value => { tab.value = value })
 watch(tab, value => emit('tabChange', value))
+const missingTools = ref(false)
+let checkID = 0
+watch(tab, async value => {
+  const id = ++checkID
+  missingTools.value = false
+  if (value === 'runtime') return
+  try {
+    const info = await services().RuntimeDependencyService.GetFFmpegInfo()
+    if (id === checkID) missingTools.value = ['missing', 'error', 'unsupported'].includes(info.status)
+  } catch { /* The dependency page shows the full error and recovery action. */ }
+}, { immediate: true })
 
 async function action(label: string, callback: () => Promise<void>) {
   if (busy.value) return
@@ -189,9 +200,13 @@ onMounted(() => {
 
 <template>
   <div class="page-wrap">
-    <header class="page-toolbar"><div><h1 class="page-title">设置</h1><p class="muted mt-1.5">管理存储、语音模型、诊断服务与显示偏好。</p></div></header>
+    <header class="page-toolbar"><h1 class="page-title">设置</h1></header>
+    <div v-if="missingTools" class="notice-info mb-4 flex-wrap items-center" role="status">
+      <TriangleAlert :size="16"/>录音和导出需要 FFmpeg，当前尚未就绪。
+      <button class="btn ml-auto" type="button" :disabled="!!busy" @click="changeTab('runtime')">检查运行依赖</button>
+    </div>
     <div class="grid items-start gap-5 md:grid-cols-[184px_minmax(0,1fr)]">
-      <nav ref="settingsNavigation" aria-label="设置菜单" class="surface grid gap-1 p-2">
+      <nav ref="settingsNavigation" aria-label="设置菜单" class="surface grid grid-cols-2 gap-1 p-2 md:sticky md:top-4 md:grid-cols-1">
         <button v-for="item in tabs" :key="item.id" type="button" class="settings-tab" :aria-current="item.id === tab ? 'page' : undefined" :disabled="!!busy" @click="changeTab(item.id)"><component :is="item.icon" :size="17" aria-hidden="true" />{{ item.title }}</button>
       </nav>
       <div class="min-w-0 space-y-4">
@@ -223,14 +238,14 @@ onMounted(() => {
                   <div class="settings-row"><label class="settings-row-label" for="profile-api-key">API Key</label><div class="flex min-w-0 gap-2"><input id="profile-api-key" v-model="profile.apiKey" class="field number" :type="showKey ? 'text' : 'password'" spellcheck="false" autocomplete="new-password" placeholder="仅保存在本机"><button type="button" class="icon-btn" :aria-label="showKey ? '隐藏 API Key' : '显示 API Key'" :title="showKey ? '隐藏 API Key' : '显示 API Key'" @click="showKey = !showKey"><EyeOff v-if="showKey" :size="17" aria-hidden="true" /><Eye v-else :size="17" aria-hidden="true" /></button></div></div>
                   <div class="settings-row"><label class="settings-row-label" for="model-name">模型名称</label><div class="grid min-w-0 gap-2"><div class="flex gap-2"><input id="model-name" v-model="profile.modelName" class="field number" :placeholder="profile.protocol === 'openai_responses' ? '例如 gpt-4.1-mini' : '例如 deepseek-chat'" required><button type="button" class="btn shrink-0" :disabled="!!busy" @click="listModels">拉取模型</button></div><label v-if="models.length" class="sr-only" for="model-choice">从接口读取的模型</label><select v-if="models.length" id="model-choice" class="field" aria-label="选择已拉取的模型" :value="models.includes(profile.modelName) ? profile.modelName : ''" @change="profile.modelName = ($event.target as HTMLSelectElement).value"><option value="" disabled>选择模型</option><option v-for="name in models" :key="name" :value="name">{{ name }}</option></select></div></div>
                 </section>
-                <section class="settings-group" aria-labelledby="profile-budget-title">
-                  <h3 id="profile-budget-title" class="settings-group-title">上下文与生成</h3>
+                <details class="settings-group" @invalid.capture="($event.currentTarget as HTMLDetailsElement).open = true">
+                  <summary class="settings-group-title">高级参数 · 上下文与生成</summary>
                   <label class="settings-row"><span class="settings-row-label">最大上下文 Token</span><input v-model.number="profile.maxContextTokens" class="field number" type="number" min="2" step="1" required></label>
                   <label class="settings-row"><span class="settings-row-label">最大输出 Token</span><input v-model.number="profile.maxOutputTokens" class="field number" type="number" min="1" step="1" required></label>
-                  <label class="settings-row"><span class="settings-row-label">滑动窗口段数 K</span><input v-model.number="profile.contextWindowSegments" class="field number" type="number" min="0" step="1" required></label>
-                  <label class="settings-row"><span class="settings-row-label">Temperature</span><input v-model.number="profile.temperature" class="field number" type="number" min="0" max="2" step="any" required></label>
+                  <label class="settings-row"><span class="settings-row-label">引用前文段数</span><input v-model.number="profile.contextWindowSegments" class="field number" type="number" min="0" step="1" required></label>
+                  <label class="settings-row"><span class="settings-row-label">生成温度</span><input v-model.number="profile.temperature" class="field number" type="number" min="0" max="2" step="any" required></label>
                   <p class="settings-group-note">上下文预算预留输出 Token，剩余空间优先保留本段和最近的前序原文。</p>
-                </section>
+                </details>
                 <section class="settings-group">
                   <label class="settings-check-row"><span><span class="settings-row-label">默认配置</span><span class="settings-row-note">新建诊断时优先使用此模型配置。</span></span><input v-model="profile.isDefault" type="checkbox"></label>
                 </section>
@@ -259,8 +274,8 @@ onMounted(() => {
                 <section class="settings-group" aria-labelledby="prompt-content-title">
                   <h3 id="prompt-content-title" class="settings-group-title">提示词内容</h3>
                   <label class="settings-row"><span class="settings-row-label">模板名称</span><input v-model="template.name" class="field" placeholder="例如 CATTI 二口诊断" required></label>
-                  <label class="settings-row settings-row--top"><span class="settings-row-label">System Prompt</span><textarea v-model="template.systemPrompt" class="field min-h-24 leading-relaxed" rows="4" spellcheck="false" required></textarea></label>
-                  <div class="settings-row settings-row--top"><label for="user-prompt" class="settings-row-label">User Prompt</label><div class="grid min-w-0 gap-3"><textarea id="user-prompt" ref="promptEditor" v-model="template.userPromptTemplate" class="field min-h-32 leading-relaxed" rows="7" spellcheck="false" required></textarea><div class="flex flex-wrap items-center gap-2"><span class="quiet type-caption">插入变量</span><button v-for="variable in variables" :key="variable" type="button" class="pill pill-indigo number hover:underline" @click="putVariable(variable)">{{ variable }}</button></div></div></div>
+                  <label class="settings-row settings-row--top"><span class="settings-row-label">系统提示词</span><textarea v-model="template.systemPrompt" class="field min-h-24 leading-relaxed" rows="4" spellcheck="false" required></textarea></label>
+                  <div class="settings-row settings-row--top"><label for="user-prompt" class="settings-row-label">用户提示词</label><div class="grid min-w-0 gap-3"><textarea id="user-prompt" ref="promptEditor" v-model="template.userPromptTemplate" class="field min-h-32 leading-relaxed" rows="7" spellcheck="false" required></textarea><div class="flex flex-wrap items-center gap-2"><span class="quiet type-caption">插入变量</span><button v-for="variable in variables" :key="variable" type="button" class="pill pill-indigo number hover:underline" @click="putVariable(variable)">{{ variable }}</button></div></div></div>
                 </section>
                 <section class="settings-group">
                   <label class="settings-check-row"><span><span class="settings-row-label">默认模板</span><span class="settings-row-note">新建诊断时优先使用此提示词。</span></span><input v-model="template.isDefault" type="checkbox"></label>
@@ -287,7 +302,7 @@ onMounted(() => {
 .settings-tab { display: flex; min-width: 0; min-height: 38px; align-items: center; gap: 9px; border-radius: 9px; padding: 9px 10px; color: rgb(var(--text-secondary)); font-size: var(--type-body); text-align: left; }
 .settings-tab:not(:disabled):not([aria-current]):hover { background: rgb(var(--bg-elevated)); }
 .settings-tab[aria-current] { color: rgb(var(--text-primary)); background: rgb(var(--accent) / .11); font-weight: 600; }
-.settings-group { overflow: hidden; border: 1px solid rgb(var(--separator)); border-radius: 12px; background: rgb(var(--bg-surface)); }
+.settings-group { overflow: clip; border: 1px solid rgb(var(--separator)); border-radius: 12px; background: rgb(var(--bg-surface)); }
 .settings-group-title { padding: 12px 16px; color: rgb(var(--text-secondary)); font-size: var(--type-caption); font-weight: 600; letter-spacing: .01em; }
 .settings-row { display: grid; grid-template-columns: minmax(150px, .42fr) minmax(0, 1fr); align-items: center; gap: 16px; border-top: 1px solid rgb(var(--separator)); padding: 13px 16px; }
 .settings-row--top { align-items: start; }
@@ -297,5 +312,7 @@ onMounted(() => {
 .settings-check-row > span { display: grid; gap: 4px; }
 .settings-row-note { color: rgb(var(--text-tertiary)); font-size: var(--type-caption); line-height: 1.5; }
 fieldset:disabled :is(input,select,textarea) { opacity: .65; }
-@media (max-width: 640px) { .settings-row { grid-template-columns: 1fr; gap: 8px; } }
+summary.settings-group-title { color:rgb(var(--accent-text)); }
+.settings-group :focus-visible { outline-offset:-2px; }
+@media (max-width: 960px) { .settings-row { grid-template-columns: 1fr; gap: 8px; } }
 </style>

@@ -26,11 +26,17 @@ type MaterialFolder struct {
 	SizeBytes     int64      `json:"sizeBytes" db:"size_bytes"`
 }
 
+type PracticeActivity struct {
+	Count int    `json:"count"`
+	Last  string `json:"last"`
+}
+
 type MaterialListing struct {
-	Folder     *MaterialFolder  `json:"folder"`
-	Folders    []MaterialFolder `json:"folders"`
-	Materials  []Material       `json:"materials"`
-	TrashCount int              `json:"trashCount"`
+	Activity   map[string]PracticeActivity `json:"activity"`
+	Folder     *MaterialFolder             `json:"folder"`
+	Folders    []MaterialFolder            `json:"folders"`
+	Materials  []Material                  `json:"materials"`
+	TrashCount int                         `json:"trashCount"`
 }
 
 type MaterialTrash struct {
